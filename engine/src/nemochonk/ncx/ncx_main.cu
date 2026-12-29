@@ -779,6 +779,8 @@ struct Engine {
         std::vector<Region> regions;
         std::vector<uint8_t*> copy;
         std::vector<uint8_t> aliased;
+        std::vector<uint64_t> priority;
+        size_t probe = 0;
         bool active = false;
         int high = 0, limit = 0;
         size_t region = 0, used = 0, extra = 0;
@@ -809,6 +811,7 @@ struct Engine {
             }
             Region& r = regions[region];
             r.experts.push_back(g);
+            priority[g] = 0;
             copy[g] = r.start + used;
             used += (bytes + 255) & ~size_t(255);
             return copy[g];
@@ -858,6 +861,8 @@ struct Engine {
         u.limit = first - 8192;
         u.copy.assign(tier.res.size(), nullptr);
         u.aliased.assign(tier.res.size(), 0);
+        u.priority.assign(tier.res.size(), 0);
+        u.probe = 0;
         u.used = u.region = u.extra = 0;
         auto add = [&](void* p, size_t stride) {
             const size_t bytes = (max_ctx - first) * stride;
@@ -898,6 +903,31 @@ struct Engine {
         uploads.active = false;
     }
 
+    // Once the ring fills, try to replace one cold copy without dropping
+    // a whole region. Equal-size replacements keep the allocation intact.
+    // Never overwrite an expert still serving a logical pool slot.
+    uint8_t* reuse_upload(int g, size_t bytes, uint64_t priority) {
+        auto& u = uploads;
+        if (u.used + bytes <= u.regions[u.region].bytes ||
+            u.regions[(u.region + 1) % u.regions.size()].experts.empty()) return nullptr;
+        int* victim = nullptr;
+        // Sample a bounded number of regions in rotation to limit host work.
+        const size_t count = std::min<size_t>(8, u.regions.size());
+        for (size_t i = 0; i < count; ++i) {
+            if (u.probe >= u.regions.size()) u.probe = 0;
+            for (int& old : u.regions[u.probe++].experts) {
+                if (u.aliased[old] || u.priority[old] >= priority || pack.experts[old].bytes != bytes) continue;
+                priority = u.priority[old];
+                victim = &old;
+            }
+        }
+        if (!victim) return nullptr;
+        u.copy[g] = u.copy[*victim];
+        u.copy[*victim] = nullptr;
+        *victim = g;
+        return u.copy[g];
+    }
+
     void fetch_decode_expert(int g, int s, cudaStream_t stream) {
         if (uploads.regions.empty() || source_home(g) != HOME_PINNED) {
             fetch_expert(g, s, stream);
@@ -905,21 +935,28 @@ struct Engine {
         }
         auto& u = uploads;
         if (pool_fuse && pool_overlap && !acfg.shortcut_overlap) {
+            // The pool clock advances by TOPK per routed layer. Give a
+            // frequently used expert half a decode step per decayed hit.
+            const uint64_t priority = tier.clock + (uint64_t)(tier.heat[g] * (TOPK * pack.moe_ids.size() * 0.5f));
             if (!u.copy[g]) {
                 if (tier.heat[g] <= 2.f) {
                     fetch_expert(g, s, stream);
                     return;
                 }
                 const size_t bytes = pack.experts[g].bytes;
-                if (u.used + bytes > u.regions[u.region].bytes)
-                    restore_region(u.regions[(u.region + 1) % u.regions.size()], stream);
-                uint8_t* saved = u.append(g, bytes);
+                uint8_t* saved = reuse_upload(g, bytes, priority);
+                if (!saved) {
+                    if (u.used + bytes > u.regions[u.region].bytes)
+                        restore_region(u.regions[(u.region + 1) % u.regions.size()], stream);
+                    saved = u.append(g, bytes);
+                }
                 CK(cudaMemcpyAsync(saved, tier.pin_host_ptr(g), bytes,
                                    cudaMemcpyHostToDevice, stream));
                 tier.fetch_bytes += bytes;
             }
             u.active = true;
             u.aliased[g] = 1;
+            u.priority[g] = priority;
             return;
         }
         if (copy_saved_expert(g, s, stream)) return;
