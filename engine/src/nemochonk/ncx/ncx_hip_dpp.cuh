@@ -28,6 +28,11 @@ __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int k, int wi
             else if (k == 4) r = __builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false);
             else if (k == 2) r = __builtin_amdgcn_permlane16(u, u, 0x54761032u, 0xdcfe98bau, false, false);
             else r = __builtin_amdgcn_permlane16(u, u, 0x67452301u, 0xefcdab89u, false, false);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+            // A lane-zero store must not let Clang sink this exchange
+            // below a divergent branch. Its source lanes must still be live.
+            asm volatile("" : "+v"(r));
+#endif
             T out;
             __builtin_memcpy(&out, &r, 4);
             return out;
