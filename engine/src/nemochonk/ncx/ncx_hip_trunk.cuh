@@ -12,9 +12,9 @@
 
 namespace hipq {
 
-template <int KT, int RW, bool X16, bool ACT, typename OutT>
+template <int KT, int RW, bool X16, bool ACT, typename OutT, bool Prepared = false>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
-                                                  int fwht, float clamp_scale, OutT* __restrict__ y) {
+                                                  int fwht, float clamp_scale, OutT* __restrict__ y, sm86q::DmSlot planes) {
     constexpr int K = KT, NC = K / 512, NCH = K / 128;
     __shared__ __align__(16) int8_t xh[K];
     __shared__ __align__(16) int8_t xl[X16 ? K : 16];
@@ -35,33 +35,39 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
             e[r][c] = sr[base >> 6];
         }
     }
-    for (int ch = warp; ch < NCH; ch += 8) {
-        float v[4];
-        const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float f = __bfloat162float(xr[i]);
-            v[i] = ACT ? act_relu2(f, clamp_scale) : f;
+    // A single decode vector can also arrive already quantized on this stream.
+    if constexpr (!Prepared) {
+        for (int ch = warp; ch < NCH; ch += 8) {
+            float v[4];
+            const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float f = __bfloat162float(xr[i]);
+                v[i] = ACT ? act_relu2(f, clamp_scale) : f;
+            }
+            if (fwht) warp_fwht128(v, lane);
+            float s;
+            uint32_t wh, wl;
+            sm86q::quant128<X16>(v, s, wh, wl);
+            *reinterpret_cast<uint32_t*>(xh + ch * 128 + lane * 4) = wh;
+            if constexpr (X16) *reinterpret_cast<uint32_t*>(xl + ch * 128 + lane * 4) = wl;
+            if (lane == 0) xsc[ch] = s;
         }
-        if (fwht) warp_fwht128(v, lane);
-        float s;
-        uint32_t wh, wl;
-        sm86q::quant128<X16>(v, s, wh, wl);
-        *reinterpret_cast<uint32_t*>(xh + ch * 128 + lane * 4) = wh;
-        if constexpr (X16) *reinterpret_cast<uint32_t*>(xl + ch * 128 + lane * 4) = wl;
-        if (lane == 0) xsc[ch] = s;
+        __syncthreads();
     }
-    __syncthreads();
+    const int8_t* high = Prepared ? planes.xh : xh;
+    const int8_t* low = Prepared ? planes.xl : xl;
+    const float* scales = Prepared ? planes.xsc : xsc;
     float acc[RW];
     #pragma unroll
     for (int r = 0; r < RW; ++r) acc[r] = 0.f;
     #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const int base = c * 512 + lane * 16;
-        const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
+        const uint4 h4 = *reinterpret_cast<const uint4*>(high + base);
         uint4 l4 = make_uint4(0, 0, 0, 0);
-        if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
-        const float s = xsc[base >> 7];
+        if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(low + base);
+        const float s = scales[base >> 7];
         #pragma unroll
         for (int r = 0; r < RW; ++r) {
             int sh = __dp4a((int)qq[r][c].x, (int)h4.x, 0);
@@ -90,8 +96,22 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
 
 template <int KT, int RW, bool X16, bool ACT, typename OutT>
 static void launch_h_inst(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
-    k_gemv_q8h<KT, RW, X16, ACT, OutT><<<dim3((N + 8 * RW - 1) / (8 * RW)), 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y);
+    k_gemv_q8h<KT, RW, X16, ACT, OutT><<<dim3((N + 8 * RW - 1) / (8 * RW)), 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y, sm86q::DmSlot{});
 }
+
+#if defined(STRATA_USE_HIP)
+// On gfx1101, three output rows per wave balance weight loads with register
+// pressure for the wide Compact projections. Reuse the existing two INT8
+// planes so every row keeps the same 16-bit activation and reduction order.
+static void launch_compact_dm(const int8_t* q, const float* sc, const __nv_bfloat16* x,
+                              int N, bool fwht, __nv_bfloat16* y, cudaStream_t st) {
+    constexpr int K = 3072;
+    auto& p = sm86q::dm_slot_for(st);
+    sm86q::k_dm_prep<false><<<K / 128, 32, 0, st>>>(x, K, fwht, 0.f, p.xh, p.xl, p.xsc);
+    k_gemv_q8h<K, 3, true, false, __nv_bfloat16, true><<<(N + 23) / 24, 256, 0, st>>>(q, sc, nullptr, N, 0, 0.f, y, p);
+}
+#endif
+
 template <int RW, bool X16, bool ACT, typename OutT>
 static void launch_h_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     switch (K) {

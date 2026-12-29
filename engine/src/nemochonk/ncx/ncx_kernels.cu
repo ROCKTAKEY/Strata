@@ -1657,6 +1657,13 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
     if (act ? hipq::try_launch_lds_tb<DC_S8, true, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st)
             : hipq::try_launch_lds_tb<DC_S8, false, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st))
         return;
+    if (M == 1 && !act && hipgemm::g_compact_i8 && sm86q::g_dm_global && sm86q::dm_slots_ready()) {
+        if (K == 3072 && (N == 18528 || N == 4096 || N == 12288))
+            return hipq::launch_compact_dm(q, sc, x, N, fwht, y, st);
+        // For the smaller GDP output, fuse activation preparation into the GEMV.
+        if (K == 1536 && N == 3072)
+            return hipq::launch_h_inst<1536, 5, true, false, __nv_bfloat16>(q, sc, x, N, fwht, cs, y, st);
+    }
 #endif
     if (act) sm86q::launch_dm<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
     else sm86q::launch_dm<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
