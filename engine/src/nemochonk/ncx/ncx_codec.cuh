@@ -253,10 +253,20 @@ __device__ __forceinline__ uint32_t sign_mask4(uint32_t s4) { return ((s4 * 0x00
 __device__ __forceinline__ uint32_t neg_bytes(uint32_t mag, uint32_t m) { return __vsub4(mag ^ m, m); }
 // 4 E2M1 nibbles (low 16 bits of nb) -> 4 signed int8 holding 2 x value
 __device__ __forceinline__ uint32_t e2m1x2_4(uint32_t nb) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+    // Expand the low four E2M1 nibbles to byte selectors. Lookup both
+    // signs of twice the magnitude, then pick one byte per sign bit.
+    const uint32_t lanes = __builtin_amdgcn_perm(nb >> 4, nb, 0x05010400u);
+    const uint32_t sel = lanes & 0x07070707u;
+    const uint32_t pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
+    const uint32_t neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
+    return __builtin_amdgcn_perm(neg, pos, 0x03020100u | ((lanes >> 1) & 0x04040404u));
+#else
     const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, nb & 0x7777u);
     const uint32_t s = (nb >> 3) & 0x1111u;
     const uint32_t m = ((s & 1u) | ((s << 4) & 0x100u) | ((s << 8) & 0x10000u) | ((s << 12) & 0x1000000u)) * 0xFFu;
     return neg_bytes(mag, m);
+#endif
 }
 // lane contribution of one 256-weight superblock slice: x given as two int32 (8 int8) and the float scale of its 64-group
 __device__ __forceinline__ float sb_dot_q(int code, const SbRaw& r, int xq0, int xq1, float xs) {

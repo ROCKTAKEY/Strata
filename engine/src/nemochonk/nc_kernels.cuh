@@ -271,6 +271,13 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       NcKvType kv_type = NcKvType::BF16,
                       bool use_tc = false);
 
+#if defined(STRATA_USE_HIP)
+void nc_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
+                        int N, int D, int K, cudaStream_t st);
+void nc_compact_router_topk(const float* logits, const float* bias, int32_t* ids, float* weights,
+                            int rows, float scale, cudaStream_t stream);
+#endif
+
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,

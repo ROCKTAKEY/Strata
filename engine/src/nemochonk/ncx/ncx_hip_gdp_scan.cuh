@@ -16,7 +16,13 @@ __device__ __forceinline__ void bfly_stage(float (&p)[32], int lane) {
     const bool up = (lane & N) != 0;
     #pragma unroll
     for (int i = 0; i < N; ++i) {
-        const float mine = up ? p[i + N] : p[i], send = up ? p[i] : p[i + N];
+        float a = p[i], b = p[i + N];
+#if defined(__gfx1101__)
+        // Keep both indices constant. Selecting an address first makes
+        // Clang put the entire array into private scratch on gfx1101.
+        asm volatile("" : "+v"(a), "+v"(b));
+#endif
+        const float mine = up ? b : a, send = up ? a : b;
         p[i] = mine + __shfl_xor_sync(0xffffffffu, send, N);
     }
 }
@@ -167,4 +173,190 @@ __global__ void __launch_bounds__(128) k_gdp_scan_wave(
     }
     head_state4[(size_t)dv * 32 + lane] = s0;
     head_state4[(size_t)(dv + 1) * 32 + lane] = s1;
+}
+
+// For each eight-token block, all eight workgroups along the value dimension
+// use the same normalized rows, Gram matrix and decay factors. Prepare them
+// once, then advance each pair of value rows with the original reduction and
+// FMA order. Keep the workspace bounded by reusing the idle FFN buffer.
+struct alignas(16) GdpScanBlock {
+    float4 X[32][32];
+    float G[24][32];
+    float ge[32], beta[32], decay[32];
+};
+__global__ void __launch_bounds__(128) k_scan_prep(
+    const __nv_bfloat16* __restrict__ fused, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    GdpScanBlock* __restrict__ data, int T, int H, float decay_lower_bound) {
+    __shared__ float4 sX[32][32];
+    const int h = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool is_k = lane < 24;
+    const int tk = is_k ? lane / 3 : lane - 24;    // token of this lane's row
+    const int uk = is_k ? lane - tk * 3 : 0;
+    const int jend = is_k ? lane : 3 * (tk + 1);
+
+    const float neg_exp_a = -expf(A_log[h]);
+    const float bias_h = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+
+    const int t0 = blockIdx.y * 8;
+    auto& w = data[blockIdx.y * H + h];
+    const int tc = min(8, T - t0);
+    const bool live = tk < tc;
+    const __nv_bfloat16* row = fused + (size_t)(t0 + (live ? tk : 0)) * FUSED_STRIDE;
+
+    // Normalised K / Q rows: 8 per wave
+    {
+        float4 x[8];
+        float p[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int k = m * 4 + wid;
+            const bool kk = k < 24;
+            const int tl = kk ? k / 3 : k - 24;
+            x[m] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tl < tc) {
+                const __nv_bfloat16* r = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
+                x[m] = ld_bf16x4(r + (kk ? K_OFF + (h * 3 + k - tl * 3) * 128 : Q_OFF + h * 128) + lane * 4);
+            }
+            p[m] = dot4_f(x[m], x[m]);
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int k = m * 4 + wid;
+            float inv = rsqrtf(wsum32(p[m]) + 1e-6f);
+            if (k >= 24) inv *= q_scale;
+            w.X[k][lane] = sX[k][lane] = make_float4(x[m].x * inv, x[m].y * inv, x[m].z * inv, x[m].w * inv);
+        }
+    }
+
+    // decays: gr[b] = product of the decays of tokens b + 1 .. tk, ge = through token tk
+    float g_in = 1.0f;
+    if (!is_k && live) {
+        const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+        g_in = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
+    }
+    float gr[8], ge = 1.0f;
+    #pragma unroll
+    for (int b = 7; b >= 0; --b) {
+        const float gb = rl_f(g_in, 24 + b);
+        gr[b] = b <= tk ? ge : 0.f;
+        ge = b <= tk ? ge * gb : ge;
+    }
+
+    if (wid == 0) {
+        w.ge[lane] = ge;
+        w.beta[lane] = (is_k && live) ? sigmoid_f(bf2f_u(row[B_OFF + h * 3 + uk])) : 0.f;
+        if (lane == 24 + tc - 1) {
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) w.decay[b] = gr[b];
+            w.decay[8] = ge;
+        }
+    }
+    __syncthreads();
+    float4 X[32];
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) X[k] = sX[k][lane];
+    #pragma unroll 1
+    for (int j = wid; j < 24; j += 4) {
+        const float4 kj = sX[j][lane];
+        float p[32];
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) p[k] = dot4_f(X[k], kj);
+        const float d = bfly32(p, lane);
+        float g = 0.f;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) g = (j / 3 == b) ? gr[b] : g;
+        w.G[j][lane] = (j < jend && live) ? d * g : 0.f;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_scan_apply(
+    const __nv_bfloat16* __restrict__ fused, const GdpScanBlock* __restrict__ data,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out, int T, int H) {
+    const int h = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int dv = blockIdx.y * 8 + wid * 2;
+    const bool is_k = lane < 24;
+    const int tk = is_k ? lane / 3 : lane - 24;    // token of this lane's row
+    const int uk = is_k ? lane - tk * 3 : 0;
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)dv * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv + 1) * 32 + lane];
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tc = min(8, T - t0);
+        const bool live = tk < tc;
+        const __nv_bfloat16* row = fused + (size_t)(t0 + (live ? tk : 0)) * FUSED_STRIDE;
+
+        const GdpScanBlock& w = data[(t0 / 8) * H + h];
+        const float ge = w.ge[lane];
+        const float beta = w.beta[lane];
+        float v0 = 0.f, v1 = 0.f;
+        if (is_k && live) {
+            const __nv_bfloat16* vp = row + V_OFF + (h * 3 + uk) * 64 + dv;
+            v0 = bf2f_u(vp[0]);
+            v1 = bf2f_u(vp[1]);
+        }
+
+        float4 X[32];
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) X[k] = w.X[k][lane];
+        float a0, a1;
+        {
+            float p[32];
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) p[k] = dot4_f(s0, X[k]);
+            a0 = mul_nc(ge, bfly32(p, lane));
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) p[k] = dot4_f(s1, X[k]);
+            a1 = mul_nc(ge, bfly32(p, lane));
+        }
+        // Solve in the same order as k_gdp_scan_wave.
+        float G[24], u0[24], u1[24];
+        #pragma unroll
+        for (int j = 0; j < 24; ++j) G[j] = w.G[j][lane];
+        #pragma unroll
+        for (int j = 0; j < 24; ++j) {
+            u0[j] = rl_f(beta * (v0 - a0), j);
+            u1[j] = rl_f(beta * (v1 - a1), j);
+            a0 = fmaf(G[j], u0[j], a0);
+            a1 = fmaf(G[j], u1[j], a1);
+        }
+        if (!is_k && live) {
+            __nv_bfloat16* op = out + ((size_t)(t0 + tk) * H + h) * 64 + dv;
+            op[0] = f2bf_u(a0);
+            op[1] = f2bf_u(a1);
+        }
+
+        // Update the recurrent state.
+        const float g_tot = w.decay[8];
+        s0.x *= g_tot; s0.y *= g_tot; s0.z *= g_tot; s0.w *= g_tot;
+        s1.x *= g_tot; s1.y *= g_tot; s1.z *= g_tot; s1.w *= g_tot;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float gb = w.decay[b];
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int j = b * 3 + u;
+                const float w0 = u0[j] * gb, w1 = u1[j] * gb;
+                const float4 k4 = X[j];
+                s0.x = fmaf(w0, k4.x, s0.x); s0.y = fmaf(w0, k4.y, s0.y); s0.z = fmaf(w0, k4.z, s0.z); s0.w = fmaf(w0, k4.w, s0.w);
+                s1.x = fmaf(w1, k4.x, s1.x); s1.y = fmaf(w1, k4.y, s1.y); s1.z = fmaf(w1, k4.z, s1.z); s1.w = fmaf(w1, k4.w, s1.w);
+            }
+        }
+    }
+    head_state4[(size_t)dv * 32 + lane] = s0;
+    head_state4[(size_t)(dv + 1) * 32 + lane] = s1;
+}
+
+static void scan_split(const __nv_bfloat16* fused, const float* A_log, const float* dt_bias,
+                       float* ssm, __nv_bfloat16* out, int T, int H, float decay_lower_bound,
+                       void* workspace, size_t bytes, cudaStream_t st) {
+    const int capacity = (int)(bytes / (sizeof(GdpScanBlock) * H));
+    auto* data = static_cast<GdpScanBlock*>(workspace);
+    for (int off = 0; off < T; off += 8 * capacity) {
+        const int n = std::min(T - off, 8 * capacity);
+        const auto* in = fused + (size_t)off * FUSED_STRIDE;
+        k_scan_prep<<<dim3(H, (n + 7) / 8), 128, 0, st>>>(in, A_log, dt_bias, data, n, H, decay_lower_bound);
+        k_scan_apply<<<dim3(H, 8), 128, 0, st>>>(in, data, ssm, out + (size_t)off * H * 64, n, H);
+    }
 }

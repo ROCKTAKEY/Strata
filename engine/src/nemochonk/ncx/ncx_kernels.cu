@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <type_traits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1053,6 +1054,35 @@ __global__ void k_expert_iq_w2(const ExpDesc* __restrict__ tab, const int* __res
     }
 }
 
+bool launch_expert_step(const ExpDesc* host_table, const int* host_ids, int topk, float clamp_scale,
+                        const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
+    static const bool skip = std::getenv("NCX_X_SKIP") != nullptr;
+    if (topk != 10 || g_gguf_iq_experts || g_expert_i8 != 1 || g_expert_mode || !sc.aq || !sc.as || skip)
+        return false;
+    // Distribute a row tile across all ten experts before the next tile
+    // so a few expensive codecs do not leave most of the GPU idle.
+    sm86q::Step step;
+    int mx = 0;
+    for (int p = 0; p < topk; ++p) {
+        step.desc[p] = host_table[host_ids[p]];
+        mx += step.desc[p].c2 == DC_MX;
+    }
+    if (g_probe) g_probe("x_prep");
+    sm86q::k_w1q<false><<<dim3(topk, 4096 / 128), 256, 0, st>>>(
+        step, nullptr, nullptr, sc.z, e8p, topk, clamp_scale, sc.aq, sc.as);
+    if (g_probe) g_probe("x_w1");
+    // With a majority of MXFP4 down projections, one output row per
+    // wave reduces register pressure. Each dot product is unchanged.
+    if (mx > topk / 2)
+        sm86q::k_w2q<1, false><<<dim3(topk, 768 / 8), 256, 0, st>>>(
+            step, nullptr, nullptr, sc.aq, sc.as, e8p, sc.y);
+    else
+        sm86q::k_w2q<2, false><<<dim3(topk, 768 / 16), 256, 0, st>>>(
+            step, nullptr, nullptr, sc.aq, sc.as, e8p, sc.y);
+    if (g_probe) g_probe("x_w2");
+    return true;
+}
+
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
@@ -1902,6 +1932,132 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
+#if defined(STRATA_USE_HIP)
+namespace ncx::dsapp {
+// Find the same ordered-float threshold with striped counters. The
+// scores are never requantized. Stop once the entire boundary bin fits.
+template<int B, int Copies, int Bits, int R>
+__global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ scores, int stride,
+                                    int32_t* __restrict__ rows, int start) {
+    constexpr int bins = 1 << Bits;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int len = start + blockIdx.x + 1;
+    int32_t* dst = rows + (size_t)blockIdx.x * 2048;
+    const float* row = scores + (size_t)blockIdx.x * stride;
+    if (len <= 2048) {
+        for (int j = tid; j < 2048; j += B) dst[j] = j < len ? j : -1;
+        return;
+    }
+    __shared__ unsigned hist[bins * Copies], pref, rem, done;
+    if (!tid) { pref = 0; rem = 2048; done = 0; }
+    __syncthreads();
+    unsigned mask = 0;
+    #pragma unroll 1
+    for (int left = 32; left > 0; left -= Bits) {
+        int shift = left > Bits ? left - Bits : 0;
+        const unsigned prefix = pref, need = rem;
+        for (int i = tid; i < bins * Copies; i += B) hist[i] = 0;
+        __syncthreads();
+        for (int j = tid; j < len; j += B) {
+            const unsigned key = ord_u32(row[j]);
+            if ((key & mask) == prefix)
+                atomicAdd(&hist[((key >> shift) & (bins - 1)) * Copies + (tid & (Copies - 1))], 1u);
+        }
+        __syncthreads();
+        // Each of 256 threads sums one consecutive part of the bins.
+        // First reduce over the lanes, then over their eight waves.
+        __shared__ unsigned wave[8];
+        constexpr int V = bins / 256;
+        unsigned sum = 0, values[V], accum = 0;
+        if (tid < 256) {
+            #pragma unroll
+            for (int i = 0; i < V; ++i) {
+                const int k = bins - 1 - tid * V - i;
+                unsigned v = 0;
+                #pragma unroll
+                for (int c = 0; c < Copies; ++c) v += hist[k * Copies + c];
+                sum += v;
+                values[i] = v;
+            }
+            accum = sum;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                unsigned x = __shfl_up_sync(0xffffffffu, accum, d);
+                if (lane >= d) accum += x;
+            }
+            if (lane == 31) wave[tid >> 5] = accum;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            unsigned before = accum - sum;
+            #pragma unroll
+            for (int i = 0; i < 7; ++i)
+                if (i < tid / 32) before += wave[i];
+            #pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (before < need && need <= before + values[i]) {
+                    const unsigned k = bins - 1 - tid * V - i;
+                    pref = prefix | (k << shift);
+                    rem = need - before;
+                    done = before + values[i] == need;
+                }
+                before += values[i];
+            }
+        }
+        mask = ~0u << shift;
+        __syncthreads();
+        if (done) break;
+    }
+    // Count stronger keys and equal keys separately in each contiguous
+    // range of 32 * R scores. The two 16-bit totals fit since the whole
+    // block processes at most 32768 keys at once. Use earlier ranges to
+    // assign both output positions and the lowest-indexed ties.
+    const unsigned threshold = pref, ties = rem;
+    constexpr int W = B / 32;
+    const int warp = tid / 32;
+    unsigned prior_gt = 0, prior_eq = 0;
+    for (int base = 0; base < len; base += R * B) {
+        unsigned gt = 0, eq = 0, pair = 0;
+        const int i = base + warp * R * 32 + lane;
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            const bool valid = i + 32 * j < len;
+            const unsigned key = valid ? ord_u32(row[i + 32 * j]) : 0;
+            const unsigned above = __ballot_sync(0xffffffffu, valid && key > threshold);
+            const unsigned equal = __ballot_sync(0xffffffffu, valid && key == threshold);
+            if (valid && key > threshold) gt |= 1u << j;
+            if (valid && key == threshold) eq |= 1u << j;
+            pair += (__popc(above) << 16) + __popc(equal);
+        }
+        if (!lane) hist[warp] = pair;
+        __syncthreads();
+        unsigned scan = lane < W ? hist[lane] : 0;
+        #pragma unroll
+        for (int d = 1; d < W; d <<= 1) {
+            unsigned v = __shfl_up_sync(0xffffffffu, scan, d);
+            if (lane >= d) scan += v;
+        }
+        const unsigned all = __shfl_sync(0xffffffffu, scan, W - 1);
+        unsigned before = __shfl_sync(0xffffffffu, scan, warp) - pair;
+        const unsigned low = (1u << lane) - 1;
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            const bool larger = gt & (1u << j), tied = eq & (1u << j);
+            const unsigned above = __ballot_sync(0xffffffffu, larger);
+            const unsigned equal = __ballot_sync(0xffffffffu, tied);
+            const unsigned ng = prior_gt + (before >> 16) + __popc(above & low);
+            const unsigned ne = prior_eq + (before & 65535) + __popc(equal & low);
+            if (larger || (tied && ne < ties))
+                dst[ng + (ne < ties ? ne : ties)] = i + 32 * j;
+            before += (__popc(above) << 16) + __popc(equal);
+        }
+        prior_gt += all >> 16;
+        prior_eq += all & 65535;
+        __syncthreads();
+    }
+}
+}  // namespace ncx::dsapp
+#endif
 #include "ncx_topk_par.cuh"
 
 namespace ncx {
@@ -2376,7 +2532,16 @@ bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos
     return dsapp::launch_topk_par(scores, stride, topk_out, pos_start, T, topk, scratch, scratch_words, st);
 }
 
-void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
+void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st, bool compact) {
+#if defined(STRATA_USE_HIP)
+    if (compact && topk == 2048 && T >= 16 && stride > topk && stride <= 131072) {
+        if (stride <= 8192)
+            dsapp::k_compact_stable<512, 4, 8, 8><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
+        else
+            dsapp::k_compact_stable<1024, 4, 11, 16><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        return;
+    }
+#endif
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
