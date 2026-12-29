@@ -818,6 +818,17 @@ struct Engine {
         }
     } uploads;
 
+    // Keep immutable file-backed slabs in free KV space between short
+    // prefills. Never wrap into an existing region here: the decode cache
+    // owns the replacement policy and the current prefill may still read it.
+    void save_prefill_read(int g, int slot, size_t bytes) {
+        auto& u = uploads;
+        if (pp_on || kv_stream_on || u.regions.empty() || u.active || u.extra || u.copy[g]) return;
+        if (u.region + 1 == u.regions.size() && u.used + bytes > u.regions.back().bytes) return;
+        auto* dst = u.append(g, bytes);
+        CK(cudaMemcpyAsync(dst, tier.d_pool + tier.slot_off[slot], bytes, cudaMemcpyDeviceToDevice, stc));
+    }
+
     void reserve_kv_rows(int upto) {
         // Single steps, super-batches and host checkpoint restores all
         // pass here before writing KV. Rewinding a conversation cannot
@@ -6543,6 +6554,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         if (!enqueue) return true;
         CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)j.slot], j.dst, j.bytes, cudaMemcpyHostToDevice, stc));
         CK(cudaEventRecord(tier.stage_ev[j.stage], stc));
+        if (j.home == HOME_PACK) save_prefill_read(base_g + experts[j.slot - slot0], j.slot, j.bytes);
         tier.stage_used[j.stage] = true;
         tier.fetch_bytes += j.bytes;
         return true;
@@ -7335,7 +7347,10 @@ void Engine::reset() {
     if (pp_on) pp_end();
     restore_upload_slots();
     uploads.high = 0;
-    uploads.regions.clear();
+    // A reset rewinds the KV without touching the reserved tail. Release
+    // scratch slots before they are used for the next prefill.
+    if (kv_stream_on) uploads.regions.clear();
+    else uploads.release_staging();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
@@ -7926,6 +7941,7 @@ void Engine::forward(const int* ids, int T) {
     } else {
         restore_upload_slots();
         if (uploads.extra) uploads.release_staging();
+        if (T > 8 && !pp_on && !kv_stream_on && pp_readahead) reserve_upload_cache();
     }
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
