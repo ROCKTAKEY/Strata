@@ -702,11 +702,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     constexpr size_t IMG_EMB_CACHE_MAX_ITEMS = 16;
     e.reset();
     std::vector<float> row(VOCAB);
+    // Keep at most the two discarded allocations needed for the next
+    // prompt and reply. A parked snapshot must remain immutable.
+    std::vector<std::shared_ptr<NcxCkpt::State>> spare;
+    auto recycle = [&](NcxCkpt& c) {
+        if (e.xs.compact_rdna3 && spare.size() < 2 && c.blob.use_count() == 1)
+            spare.push_back(std::move(c.blob));
+    };
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
-            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size() || !ncx_imgs_match_live(cks[i].imgs, live_imgs))
+            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size() || !ncx_imgs_match_live(cks[i].imgs, live_imgs)) {
+                recycle(cks[i]);
                 cks.erase(cks.begin() + (long)i);
-            else ++i;
+            } else ++i;
         }
     };
     auto imgs_at_pos = [&](size_t pos_lim, std::vector<NcxImgSig>& out_imgs) -> bool {
@@ -793,6 +801,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
             if (e.xs.compact_rdna3) c.blob.swap(cks[v].blob);
             cks.erase(cks.begin() + (long)v);
+        } else if (!spare.empty()) {
+            c.blob = std::move(spare.back());
+            spare.pop_back();
         }
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
@@ -1044,6 +1055,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const bool continue_live = best && best->toks.size() == (size_t)e.pos && best->blob == saved_on_device.lock() &&
                                    e.xs.compact_rdna3 && !e.pp_on && !e.mtp.loaded && !e.kv_stream_on && !has_img;
         saved_on_device.reset();
+        spare.clear();
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
@@ -1110,6 +1122,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             live.clear();
             live_imgs = new_live_imgs;
             live_prompt_len = 0;
+            for (auto& c : cks) recycle(c);
             cks.clear();
         }
         live.insert(live.end(), ids.begin() + reused, ids.end());
@@ -1149,6 +1162,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
         const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
+        if (allow_super_serve) spare.clear();  // super batches supply their own snapshots
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
