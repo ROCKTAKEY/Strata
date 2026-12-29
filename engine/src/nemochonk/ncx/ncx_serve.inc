@@ -683,6 +683,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
+    std::weak_ptr<NcxCkpt::State> saved_on_device;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
@@ -797,6 +798,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         c.imgs = std::move(c_imgs);
         ncx_ckpt_save(e, c, mtp_has_prev);
         c.used = ++clock;
+        saved_on_device = c.blob;
         cks.push_back(std::move(c));
     };
 
@@ -1037,6 +1039,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
+        // A direct continuation can use the exact GDP state just saved.
+        // Check the snapshot itself, since two branches can have equal length.
+        const bool continue_live = best && best->toks.size() == (size_t)e.pos && best->blob == saved_on_device.lock() &&
+                                   e.xs.compact_rdna3 && !e.pp_on && !e.mtp.loaded && !e.kv_stream_on && !has_img;
+        saved_on_device.reset();
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
@@ -1082,7 +1089,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            ncx_ckpt_restore(e, *best);
+            if (!continue_live) ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
             if (best->mtp_ok) {
                 have_prev = true;
