@@ -709,12 +709,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 #endif
 }
 
-// Native Compact short S8 projections on gfx1101. Cover the prompt with
-// one tile along M. Each workgroup streams a strip of output columns,
+// Native Compact short S8 projections on gfx1101. Cover up to 128 rows
+// per tile. Each workgroup streams a strip of output columns,
 // prefetching the next 64 weights while the current tile is in LDS.
 // Accumulate the four integer products per scale before the FP32 FMA,
 // in exactly the same K order as the regular kernels.
-template <int BM, int BN, int TM, int TN>
+template <int BM, int BN, int TM, int TN, bool Multi = false>
 __global__ void __launch_bounds__((BM / TM) * (BN / TN) / 8) k_compact_i8(
     const int8_t* __restrict__ w, const float* __restrict__ ws,
     const int8_t* __restrict__ a, const float* __restrict__ as,
@@ -727,7 +727,15 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN) / 8) k_compact_i8(
     static_assert(BM % WM == 0 && BN % WN == 0 && threads >= BM + BN);
     const int tid = threadIdx.x, lane = tid & 31, r = lane & 15, wave = tid >> 5;
     const int m = (wave / (BN / WN)) * WM, n = (wave % (BN / WN)) * WN;
-    const int col = blockIdx.x * BN;
+    const int col = (Multi ? blockIdx.y : blockIdx.x) * BN;
+    if constexpr (Multi) {
+        // Adjacent blocks consume the same weights across a few row tiles.
+        const int row = blockIdx.x * BM;
+        a += (size_t)row * K;
+        as += (size_t)row * (K / 128);
+        out += (size_t)row * N;
+        M -= row;
+    }
     __shared__ uint4 sa[BM][5], sw[BN][5];
     __shared__ float scale[BM + BN];
     float acc[TM][TN][8] = {};
@@ -797,11 +805,13 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN) / 8) k_compact_i8(
 #endif
 }
 
-template <int BM, int BN, int TM, int TN>
+template <int BM, int BN, int TM, int TN, bool Multi = false>
 static void compact_i8(const void* w, const float* ws, const int8_t* a, const float* as,
                        int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     constexpr int threads = (BM / TM) * (BN / TN) / 8;
-    k_compact_i8<BM, BN, TM, TN><<<(N + BN - 1) / BN, threads, 0, st>>>(
+    const int cols = (N + BN - 1) / BN;
+    const dim3 grid = Multi ? dim3((M + BM - 1) / BM, cols) : dim3(cols);
+    k_compact_i8<BM, BN, TM, TN, Multi><<<grid, threads, 0, st>>>(
         static_cast<const int8_t*>(w), ws, a, as, M, N, K, y);
 }
 
@@ -856,10 +866,19 @@ static bool launch_hip_gemm_impl(
         else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
 
         if constexpr (CODE == DC_S8 && std::is_same_v<OutT, __nv_bfloat16>) {
-            if (g_compact_i8 && M <= 128 &&
+            if (g_compact_i8 && M <= 512 &&
                 ((K == 3072 && (N == 18528 || N == 12288 || N == 4096)) ||
                  (N == 3072 && (K == 1536 || K == 4096 || K == 12288)))) {
-                if (M <= 32) compact_i8<32, 32, 1, 1>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
+                if (M > 128) {
+                    // Short prefills can leave much of a 128-row block empty.
+                    // Keep narrower output tiles for the long inner products.
+                    if (N == 3072 && K == 1536 && M <= 256)
+                        compact_i8<64, 64, 1, 2, true>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
+                    else if (K <= 3072 && M % 128 > 0 && M % 128 <= 64)
+                        compact_i8<64, 128, 1, 4, true>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
+                    else
+                        compact_i8<128, 64, 2, 2, true>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
+                } else if (M <= 32) compact_i8<32, 32, 1, 1>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
                 else if (M <= 48 && N >= 12288) compact_i8<48, 64, 3, 1>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
                 else if (M <= 48) compact_i8<48, 64, 1, 2>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
                 else if (M <= 64 && N == 18528) compact_i8<64, 64, 1, 2>(w_raw, w_sc, g_ah, g_asc, M, N, K, y, st);
