@@ -1008,6 +1008,7 @@ struct Engine {
         }
     }
 
+    size_t decode_aq_stride = 0;
     void borrow_staging() {
         // During single-token decode all of the fallback experts for a
         // layer fit into the first TOPK slots, even if none are resident.
@@ -1022,6 +1023,20 @@ struct Engine {
             u.regions.push_back({tier.d_pool + tier.slot_off[i], bytes, {}});
             ++u.extra;
         }
+
+        // Single-row decode leaves the tails of the steady row buffers
+        // unused. Release these with the staging slots before any batch,
+        // reset or prefill. Never borrow xs.h: checkpoints use it too.
+        if (Tmax <= keep || mtp.loaded || kv_stream_on) return;
+        auto add_tail = [&](void* base, size_t stride) {
+            const size_t bytes = (Tmax - keep) * stride;
+            if (!base || bytes < tier.slot_bytes) return;
+            u.regions.push_back({static_cast<uint8_t*>(base) + keep * stride, bytes, {}});
+            ++u.extra;
+        };
+        add_tail(d_streams, R * H * sizeof(float));
+        add_tail(xs.y, TOPK * LAT * sizeof(float));
+        add_tail(xs.aq, TOPK * decode_aq_stride);
     }
 
     void reserve_upload_cache() {
@@ -4313,6 +4328,12 @@ void Engine::alloc_row_scratch(size_t T) {
         xs.y = dalloc<float>(T * TOPK * LAT);
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
+    }
+    if (dmode == 2 && !pp_aliasing) {
+        // Only lend quantized rows if the entire buffer is outside the
+        // overlapping mixer and FFN workspace.
+        const auto* aq = reinterpret_cast<const uint8_t*>(xs.aq);
+        decode_aq_stride = aq >= d_arena + mix_ffn_end ? aq_stride : 0;
     }
     d_final_h = dalloc<bf16>(T * H);
     d_pairs = dalloc<int>(T * TOPK);
