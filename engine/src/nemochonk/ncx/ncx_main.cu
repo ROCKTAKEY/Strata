@@ -1292,6 +1292,7 @@ struct Engine {
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
+    int32_t* mapped_ids = nullptr;  // device view of h_ids for the Compact router
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
@@ -2213,15 +2214,19 @@ struct Engine {
     bool pf_pending = false;
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
-    void route_compact(const float* bias, int32_t* ids, float* weights, int rows) {
+    // Return true only when this launch also publishes all selected ids
+    // to the host. Other paths retain their normal device-to-host copy.
+    bool route_compact(const float* bias, int32_t* ids, float* weights, int rows, bool publish = false) {
 #if defined(STRATA_USE_HIP)
         static const bool warp = std::getenv("NCX_TOPK_WARP") != nullptr;
         if (!warp && NEXP == 512 && TOPK == 10 && xs.compact_rdna3) {
-            nc_compact_router_topk(d_router, bias, ids, weights, rows, ROUTED_SCALE, st);
-            return;
+            int32_t* mirror = publish && rows <= 128 ? mapped_ids : nullptr;
+            nc_compact_router_topk(d_router, bias, ids, weights, rows, ROUTED_SCALE, st, mirror);
+            return mirror != nullptr;
         }
 #endif
         nc_moe_router_topk(d_router, bias, ids, weights, rows, NEXP, TOPK, ROUTED_SCALE, true, st);
+        return false;
     }
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
@@ -2596,7 +2601,7 @@ struct Engine {
 
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
-    void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
+    void run_moe_pool(Layer& l, int T, int phase = 0, bool published = false);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     bool ensure_stage();
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void fetch_prefill_readahead(const int* experts, int count, int base_g, int slot0);
@@ -4309,7 +4314,19 @@ void Engine::setup_experts() {
     for (size_t i = 0; i < total_experts; ++i) tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));  // gentle prior [0.05..2.0] so active prompt locality adapts within 2-3 hits
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
+    unsigned id_flags = cudaEventDisableTiming;
+#if defined(STRATA_USE_HIP) && defined(hipEventReleaseToSystem)
+    // The CPU reads the mapped buffer only after synchronizing ev_ids.
+    if (xs.compact_rdna3 && arch.name.find("(gfx1101)") != std::string::npos) {
+        if (cudaHostGetDevicePointer(&mapped_ids, h_ids, 0) == cudaSuccess && mapped_ids)
+            id_flags |= hipEventReleaseToSystem;
+        else {
+            mapped_ids = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
+#endif
+    CK(cudaEventCreateWithFlags(&ev_ids, id_flags));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
         int thr = cpu_threads;
@@ -6811,7 +6828,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
-void Engine::run_moe_pool(Layer& l, int T, int phase) {
+void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
         if (!pp.grp.empty() && !(kcopy_opt && !cpool)) CK(cudaStreamWaitEvent(st, ev_copy, 0));
         if (!pp.res_list.empty() || !pp.grp.empty()) {
@@ -6857,8 +6874,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         // On gfx1101 a D2H copy above 16 KiB slows the following
         // expert uploads. Keep the same stream and completion event.
         const int batch = (!pack.is_gguf && pack.profile == 0 && arch.cls == ncx::ArchClass::RDNA3 && !peer) ? 4096 : P;
-        for (int i = 0; i < P; i += batch)
-            CK(cudaMemcpyAsync(h_ids + i, d_topk_ids + i, (size_t)std::min(P - i, batch) * 4, cudaMemcpyDeviceToHost, st));
+        if (!published) {
+            for (int i = 0; i < P; i += batch)
+                CK(cudaMemcpyAsync(h_ids + i, d_topk_ids + i, (size_t)std::min(P - i, batch) * 4, cudaMemcpyDeviceToHost, st));
+        }
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
@@ -8105,6 +8124,7 @@ void Engine::forward(const int* ids, int T) {
         // shortcut-MoE routed branch reads the PRE-mixer residual
         bool fr = false, dpar = false, projected = false;
         if (l.ffn == 2) {
+            bool published = false;
             const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
@@ -8124,7 +8144,7 @@ void Engine::forward(const int* ids, int T) {
                         std::swap(st, st2);
                     }
                 }
-                if (!layer_ov) route_compact(l.router_bias, d_topk_ids, d_topk_wts, T);
+                if (!layer_ov) published = route_compact(l.router_bias, d_topk_ids, d_topk_wts, T, defer_pool);
             } else {
             if (use_wstep) {
                 if (l.mixer != 0) {
@@ -8166,7 +8186,7 @@ void Engine::forward(const int* ids, int T) {
             } else
 #endif
                 bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
-            if (!layer_ov) route_compact(l.router_bias, d_topk_ids, d_topk_wts, T);
+            if (!layer_ov) published = route_compact(l.router_bias, d_topk_ids, d_topk_wts, T, defer_pool);
             }
             }
             pmark("moe_router");
@@ -8234,7 +8254,7 @@ void Engine::forward(const int* ids, int T) {
                 }
                 }
             } else if (defer_pool) {
-                run_moe_pool(l, T, 1);
+                run_moe_pool(l, T, 1, published);
                 hts(1);
             } else if (spec_tail) {
                 // sp-moe: the routed tail (combine, norm, up projection) is queued right behind the early expert launch, BEFORE the host has looked at the ids; a layer whose ids
