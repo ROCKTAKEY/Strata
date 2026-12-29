@@ -202,14 +202,15 @@ struct NcxParkedConv {
     std::vector<int> toks;
     std::vector<NcxImgSig> imgs;
     std::vector<NcxCkpt> ckpts;
-    std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
+    size_t dsa_kv_bytes = 0;
+    std::unique_ptr<uint8_t[]> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
     std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
     int saved_len = 0;
     int prompt_len = 0;  // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
     int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;
     uint64_t used = 0;
     size_t total_bytes() const {
-        size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
+        size_t bytes = dsa_kv_bytes + mtp_ring.size() + toks.size() * sizeof(int);
         for (const auto& c : ckpts) bytes += c.blob->size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
         return bytes;
     }
@@ -281,12 +282,18 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     const size_t ikc_b = (size_t)len * IDX_HD * 2;
     const size_t ikc16_b = e.sm120_idx_on ? ikc_b : 0u;
     const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
-    p.dsa_kv.resize(n_dsa * lb);
+    p.dsa_kv_bytes = n_dsa * lb;
+    // Compact's packed layout writes every byte of K, V and the index
+    // before publication. Keep optional planar and FP16 fields zeroed.
+    if (e.xs.compact_rdna3 && !use_planar && !e.sm120_idx_on)
+        p.dsa_kv.reset(new uint8_t[p.dsa_kv_bytes]);
+    else
+        p.dsa_kv.reset(new uint8_t[p.dsa_kv_bytes]());
     if (e.kv_stream_on) CK(cudaStreamSynchronize(e.st));
     size_t off = 0;
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
-        uint8_t* b = p.dsa_kv.data() + off;
+        uint8_t* b = p.dsa_kv.get() + off;
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
             // Authoritative streamed KV already lives in contiguous host VA [0, len) across lazy chunks;
             // plain std::memcpy avoids cudaMemcpyDeviceToHost invalid-argument across separate cudaHostRegister regions.
@@ -370,7 +377,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
-        const uint8_t* b = p.dsa_kv.data() + off;
+        const uint8_t* b = p.dsa_kv.get() + off;
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
             std::memcpy(l.dsa.kv_stream.h_kc, b, copy_kc_b);
             std::memcpy(l.dsa.kv_stream.h_vc, b + saved_kc_b, copy_vc_b);
