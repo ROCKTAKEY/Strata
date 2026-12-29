@@ -1297,11 +1297,16 @@ struct Engine {
         std::vector<int> slot_bkt;       // [nhot] current bucket id (-1 = unlinked)
         std::vector<int> prev, next;     // [nhot] intrusive doubly-linked list links
         std::vector<int> head, tail;     // [caps.size() * STRIDE]
-        void clear() { ready = false; nhot_cap = 0; caps.clear(); slot_ci.clear(); slot_bkt.clear(); prev.clear(); next.clear(); head.clear(); tail.clear(); }
+        // Start a RAM-backed search after the prefix of device-only
+        // experts already skipped in this bucket. Never skip a protected
+        // or promoting host slot, as its protection can end on the next call.
+        std::vector<int> host_head;
+        void clear() { ready = false; nhot_cap = 0; host_head.clear(); caps.clear(); slot_ci.clear(); slot_bkt.clear(); prev.clear(); next.clear(); head.clear(); tail.clear(); }
         void unlink(int s) {
             const int b = slot_bkt[(size_t)s];
             if (b < 0) return;
             const int p = prev[(size_t)s], n = next[(size_t)s];
+            if (host_head[b] == s) host_head[b] = n;
             if (p >= 0) next[(size_t)p] = n; else head[(size_t)b] = n;
             if (n >= 0) prev[(size_t)n] = p; else tail[(size_t)b] = p;
             prev[(size_t)s] = next[(size_t)s] = -1;
@@ -1313,6 +1318,7 @@ struct Engine {
             next[(size_t)s] = -1;
             if (t >= 0) next[(size_t)t] = s; else head[(size_t)b] = s;
             tail[(size_t)b] = s;
+            if (host_head[b] < 0) host_head[b] = s;
             slot_bkt[(size_t)s] = b;
         }
         int bucket_for(int s, int g) const {
@@ -1323,7 +1329,11 @@ struct Engine {
         void touch(int s, int g) {
             if (!ready || s < 0 || s >= nhot_cap) return;
             const int b = bucket_for(s, g);
-            if (slot_bkt[(size_t)s] == b && tail[(size_t)b] == s) return;
+            if (slot_bkt[(size_t)s] == b && tail[(size_t)b] == s) {
+                // The slot may now hold a different expert in the same layer.
+                if (host_head[b] < 0) host_head[b] = s;
+                return;
+            }
             unlink(s);
             push_back(s, b);
         }
@@ -1346,6 +1356,7 @@ struct Engine {
             prev.assign((size_t)nhot_active, -1);
             next.assign((size_t)nhot_active, -1);
             head.assign(caps.size() * STRIDE, -1);
+            host_head.assign(caps.size() * STRIDE, -1);
             tail.assign(caps.size() * STRIDE, -1);
             std::vector<int> ord((size_t)nhot_active);
             std::iota(ord.begin(), ord.end(), 0);
@@ -3314,6 +3325,8 @@ struct Engine {
         CK(cudaMemcpyAsync(host, src, bytes, cudaMemcpyDeviceToHost, save_stream));
         std::swap(tier.pin_ptr[g], tier.pin_ptr[keep]);
         std::swap(tier.pin_dev[g], tier.pin_dev[keep]);
+        // The newly backed expert is at the front of its LRU bucket.
+        vlru.host_head[vlru.slot_bkt[cold]] = cold;
         protect[cold] = 1;
         return true;
     }
@@ -8393,14 +8406,15 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
                 }
                 for (int lb = 0; lb < VictimLru::MAX_LAYERS; ++lb) {
                     const int b = (int)ci * VictimLru::STRIDE + lb;
-                    int s = vlru.head[(size_t)b];
+                    int s = skip_homeless ? vlru.host_head[b] : vlru.head[b];
                     while (s >= 0) {
-                        if (!protect[(size_t)s] &&
-                            !((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen)) {
-                            const int g = tier.slot_g[(size_t)s];
-                            if (!(skip_homeless && g >= 0 && source_home(g) == HOME_PACK)) break;
+                        const int g = tier.slot_g[s];
+                        if (skip_homeless && g >= 0 && source_home(g) == HOME_PACK) {
+                            if (s == vlru.host_head[b]) vlru.host_head[b] = vlru.next[s];
+                        } else if (!protect[s] && !((size_t)s < slot_promo_gen.size() && slot_promo_gen[s] == promo_gen)) {
+                            break;
                         }
-                        s = vlru.next[(size_t)s];
+                        s = vlru.next[s];
                     }
                     if (s < 0) continue;
                     const uint64_t lu = tier.last[(size_t)s];
