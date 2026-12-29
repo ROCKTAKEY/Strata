@@ -6,7 +6,7 @@
 //      - Work items of 32 (NT_M=2) or 64 (NT_M=4) pairs per expert sharing every weight load & decode.
 //      - XOR-swizzled int8 activation LDS (zero bank conflicts on uint2/ds_read_b64 on gfx12 & uint4/ds_read_b128 on gfx11).
 //      - Direct register decode to packed int8 (MXFP4 via mx4_i8, S3_K via carry-free SWAR with zero LDS LUT, E8P via neg_bytes).
-//      - __builtin_amdgcn_s_setprio(1/0) on gfx12; #pragma unroll 1/2 on gfx11 to keep VGPRs <= 128 (zero spills).
+//      - __builtin_amdgcn_s_setprio(1/0) on gfx12. On gfx11 unroll the four K steps together so rr[] stays in registers.
 //   2. Legacy FP16 WMMA fallback (gfx11/gfx12, selected when NCX_GROUPED_I8=0 for A/B).
 //   3. Zero-spill RDNA2 (gfx1030/1031/1032) grouped prefill using __builtin_amdgcn_fdot2 (v_dot2_f32_f16), 64x16 tile, 4 acc/thread.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
@@ -32,7 +32,46 @@ __global__ void k_group_pairs_bucket_hip(
         if (tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
     }
     __syncthreads();
-    if (tid == 0) {
+    if (blockDim.x == 512) {
+        // Exclusive offsets of pairs, 16-, 32- and 64-token work items.
+        __shared__ int4 totals[16];
+        const int c = cnt[tid], rem = c % 64;
+        const int n0 = (rem > 0 && rem <= 16), n1 = (rem > 16 && rem <= 32);
+        const int n2 = (c + 31) / 64;
+        const int lane = tid & 31, wave = tid >> 5;
+        auto sum = [lane](int4 x) {
+            #pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                const int a = __shfl_up(x.x, d, 32), b = __shfl_up(x.y, d, 32);
+                const int c = __shfl_up(x.z, d, 32), e = __shfl_up(x.w, d, 32);
+                if (lane >= d) { x.x += a; x.y += b; x.z += c; x.w += e; }
+            }
+            return x;
+        };
+        int4 v = sum(make_int4(c, n0, n1, n2));
+        if (lane == 31) totals[wave] = v;
+        __syncthreads();
+        if (wave == 0) {
+            const int4 pref = sum(lane < 16 ? totals[lane] : make_int4(0, 0, 0, 0));
+            if (lane < 16) totals[lane] = pref;
+            if (lane == 15) { ng3[0] = pref.y; ng3[1] = pref.z; ng3[2] = pref.w; ng3[3] = pref.x; }
+        }
+        __syncthreads();
+        if (wave) {
+            const int4 p = totals[wave - 1];
+            v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
+        }
+        const int begin = v.x - c;
+        start[tid] = begin;
+        for (int i = 0; i < n2; ++i) {
+            const int idx = 2 * stride + v.w - n2 + i;
+            wl_e[idx] = tid; wl_s[idx] = begin + i * 64; wl_c[idx] = min(64, c - i * 64);
+        }
+        if (n0 || n1) {
+            const int idx = n0 ? v.y - 1 : stride + v.z - 1;
+            wl_e[idx] = tid; wl_s[idx] = v.x - rem; wl_c[idx] = rem;
+        }
+    } else if (tid == 0) {
         int s = 0;
         int n0 = 0, n1 = 0, n2 = 0;
         for (int e = 0; e < 512; ++e) {
@@ -58,6 +97,7 @@ __global__ void k_group_pairs_bucket_hip(
         ng3[0] = n0;
         ng3[1] = n1;
         ng3[2] = n2;
+        ng3[3] = s;  // live pairs in order[] for this resident or staged table
     }
     __syncthreads();
     for (int i = tid; i < np; i += blockDim.x) {
@@ -180,30 +220,61 @@ __device__ __forceinline__ void ncx_dec8_i8_sk(int code, const SbRaw& r, int& w0
     }
 }
 
-// Decode 16 (gfx11) or 8 (gfx12) MXFP4 weights into ncx_ifrag directly from packed nibble bytes
-__device__ __forceinline__ ncx_ifrag ncx_load_mx_ifrag(const uint8_t* wb, int cols, int row, int k_off, int hh) {
-#if defined(__GFX12__)
-    const uint32_t w = *reinterpret_cast<const uint32_t*>(wb + (size_t)row * (cols >> 1) + ((k_off + 8 * hh) >> 1));
-    return ncx_i2{sm86q::mx4_i8(w & 0xFFFFu), sm86q::mx4_i8(w >> 16)};
+// On RDNA3 the two half-waves feed identical WMMA fragments. Load and
+// decode one half per lane, then exchange it with the matching lane in
+// the other half-wave. RDNA4 consumes each half directly.
+__device__ __forceinline__ ncx_ifrag ncx_join8(int a, int b, int hh) {
+#if defined(__GFX11__)
+    int c = __builtin_amdgcn_permlanex16(a, a, 0x76543210u, 0xfedcba98u, false, false);
+    int d = __builtin_amdgcn_permlanex16(b, b, 0x76543210u, 0xfedcba98u, false, false);
+    asm volatile("" : "+v"(c), "+v"(d));
+    return ncx_i4{hh ? c : a, hh ? d : b, hh ? a : c, hh ? b : d};
 #else
-    (void)hh;
-    const uint2 w = *reinterpret_cast<const uint2*>(wb + (size_t)row * (cols >> 1) + (k_off >> 1));
-    return ncx_i4{sm86q::mx4_i8(w.x & 0xFFFFu), sm86q::mx4_i8(w.x >> 16),
-                  sm86q::mx4_i8(w.y & 0xFFFFu), sm86q::mx4_i8(w.y >> 16)};
+    return ncx_i2{a, b};
 #endif
 }
+
+// Decode 16 (gfx11) or 8 (gfx12) MXFP4 weights into ncx_ifrag directly from packed nibble bytes
+__device__ __forceinline__ ncx_ifrag ncx_load_mx_ifrag(const uint8_t* wb, int cols, int row, int k_off, int hh) {
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(wb + (size_t)row * (cols >> 1) + ((k_off + 8 * hh) >> 1));
+    return ncx_join8(sm86q::mx4_i8(w & 0xFFFFu), sm86q::mx4_i8(w >> 16), hh);
+}
 #endif
+
+// Quantize each active pair once. Store the rows in the order consumed
+// by W1, using the W2 activation buffers until W1 finishes on this stream.
+__global__ void k_pack_latent_hip(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ order,
+    const int* __restrict__ live, const __nv_bfloat16* __restrict__ z, int K10,
+    int8_t* __restrict__ aq, float* __restrict__ scales) {
+    const int chunk = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col = threadIdx.x * 4;
+    for (int i = blockIdx.x; i < *live; i += gridDim.x) {
+        const int p = order[i];
+        const __nv_bfloat16* row = z + (size_t)(p / K10) * 768 + col;
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(row[j]);
+        if (tab[ids[p]].flags & 1) warp_fwht128(v, lane);
+        float sc = 0.f;
+        uint32_t hi = 0, lo = 0;
+        sm86q::quant128<false>(v, sc, hi, lo);
+        *reinterpret_cast<uint32_t*>(aq + i * 768 + col) = hi;
+        if (lane == 0) scales[i * 6 + chunk] = sc;
+    }
+}
 
 // ------------------------------------------------------------------------------------------------
 // 1. Native Wave32 INT8 WMMA Grouped Prefill W1: NT_M in {1, 2, 4} (16, 32, or 64 pairs per expert item)
 //    Grid: (4096 / 128, work_items), Block: 256 (8 warps x 16 weight rows).
 // ------------------------------------------------------------------------------------------------
-template <int NT_M>
-__global__ void __launch_bounds__(256) k_expert_w1_i8w(
+template <int NT_M, int Waves = 8>
+__global__ void __launch_bounds__(Waves * 32) k_expert_w1_i8w(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
-    float* __restrict__ h) {
+    float* __restrict__ h, const int8_t* __restrict__ packed = nullptr,
+    const float* __restrict__ scales = nullptr) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768, GM = 16 * NT_M;
     const int it = blockIdx.y;
@@ -214,8 +285,17 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
     const ExpDesc d = tab[wl_e[it]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
 
-    // Prologue: 6 warps quantize the 6 x 128 latent chunks of all GM token rows into XOR-swizzled int8 LDS
-    if (warp < COLS / 128) {
+    if (packed) {
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < GM * 48; idx += Waves * 32) {
+            const int q = idx / 48, k = (idx % 48) * 16;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (q < cnt) v = *reinterpret_cast<const uint4*>(packed + (s0 + q) * COLS + k);
+            *reinterpret_cast<uint4*>(xs + q * COLS + ncx_swz_u32_off(q, k)) = v;
+        }
+        for (int idx = threadIdx.x; idx < GM * 6; idx += Waves * 32)
+            xsc[idx] = idx < cnt * 6 ? scales[s0 * 6 + idx] : 0.f;
+    } else if (warp < COLS / 128) {
         const int col0 = warp * 128 + lane * 4;
         #pragma unroll 1
         for (int q = 0; q < GM; ++q) {
@@ -236,7 +316,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
     }
     __syncthreads();
 
-    const int r0 = blockIdx.x * 128 + warp * 16;
+    const int r0 = blockIdx.x * (Waves * 16) + warp * 16;
     const int row = r0 + n;
     float facc[NT_M][8];
     #pragma unroll
@@ -244,10 +324,16 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
         #pragma unroll
         for (int i = 0; i < 8; ++i) facc[mi][i] = 0.f;
 
+    // In the smallest bucket a wave has only eight accumulators.
+    // Expose more independent weight loads without changing the fma order.
     if (d.c1 == DC_MX) {
         const uint8_t* wb = d.base;
         const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
+#if defined(__GFX11__)
+        #pragma unroll (NT_M == 1 ? 4 : 1)
+#else
         #pragma unroll 1
+#endif
         for (int k32 = 0; k32 < COLS; k32 += 32) {
             const uint32_t e = sb[(size_t)row * (COLS >> 5) + (k32 >> 5)];
             const float wsc = (e == 255u) ? 0.f : 0.5f * __uint_as_float(e << 23);
@@ -283,68 +369,72 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
         }
     } else {
         // E8P / S3_K: 1 scale per 64 weights (4 WMMA k-steps of 16)
-        const int code = d.c1;
-        #pragma unroll 1
-        for (int sbi = 0; sbi < COLS / 256; ++sbi) {
-            #pragma unroll 1
-            for (int sb64 = 0; sb64 < 4; ++sb64) {
-                const int k64 = sbi * 256 + sb64 * 64;
-                SbRaw rr[4 * NCX_CPT];
-                #pragma unroll
-                for (int t = 0; t < 4; ++t)
-                    #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u)
-                        sb_load1(code, d.base, ROWS, COLS, row, sbi, sb64 * 8 + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
-                if (code == DC_E8P) {
-                    #pragma unroll
-                    for (int i = 0; i < 4 * NCX_CPT; ++i) sb_load2(DC_E8P, rr[i], e8p);
-                }
-                const float wsc = (code == DC_S3) ? (0.5f * rr[0].eff) : rr[0].eff;
-                ncx_i8 itile[NT_M];
-                #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-
+        auto apply_codec = [&](auto kind) {
+            // GFX11 keeps the two codecs separate. Dynamic indexing into
+            // rr[] otherwise costs 144 bytes of scratch per lane on gfx1101.
 #if defined(__GFX11__)
-                #pragma unroll 2
+            constexpr int code = decltype(kind)::value;
 #else
-                #pragma unroll
+            const int code = kind;
 #endif
-                for (int t = 0; t < 4; ++t) {
-                    const int k_off = k64 + 16 * t;
+            #pragma unroll 1
+            for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+#if defined(__GFX11__)
+                #pragma unroll (NT_M == 1 ? 2 : 1)
+#else
+                #pragma unroll 1
+#endif
+                for (int sb64 = 0; sb64 < 4; ++sb64) {
+                    const int k64 = sbi * 256 + sb64 * 64;
+                    SbRaw rr[4];
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t)
+                        sb_load1(code, d.base, ROWS, COLS, row, sbi, sb64 * 8 + 2 * t + hh, rr[t]);
+                    if (code == DC_E8P) {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) sb_load2(DC_E8P, rr[i], e8p);
+                    }
+                    const float wsc = (code == DC_S3) ? (0.5f * rr[0].eff) : rr[0].eff;
+                    ncx_i8 itile[NT_M];
+                    #pragma unroll
+                    for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        const int k_off = k64 + 16 * t;
+                        int w0, w1;
+                        ncx_dec8_i8_sk(code, rr[t], w0, w1);
+                        const ncx_ifrag b = ncx_join8(w0, w1, hh);
 #if defined(__GFX12__)
-                    int w0, w1;
-                    ncx_dec8_i8_sk(code, rr[t], w0, w1);
-                    const ncx_ifrag b = {w0, w1};
-                    __builtin_amdgcn_s_setprio(1);
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) {
-                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
-                        itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                    }
-                    __builtin_amdgcn_s_setprio(0);
-#else
-                    int w0, w1, w2, w3;
-                    ncx_dec8_i8_sk(code, rr[2 * t], w0, w1);
-                    ncx_dec8_i8_sk(code, rr[2 * t + 1], w2, w3);
-                    const ncx_ifrag b = {w0, w1, w2, w3};
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) {
-                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
-                        itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                    }
+                        __builtin_amdgcn_s_setprio(1);
 #endif
-                }
-                const int ch = k64 >> 7;
-                #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi) {
+                        #pragma unroll
+                        for (int mi = 0; mi < NT_M; ++mi) {
+                            const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
+                            itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
+                        }
+#if defined(__GFX12__)
+                        __builtin_amdgcn_s_setprio(0);
+#endif
+                    }
+                    const int ch = k64 >> 7;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int q = mi * 16 + ncx_tok(i, hh);
-                        facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 6 + ch], facc[mi][i]);
+                    for (int mi = 0; mi < NT_M; ++mi) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int q = mi * 16 + ncx_tok(i, hh);
+                            facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 6 + ch], facc[mi][i]);
+                        }
                     }
                 }
             }
-        }
+        };
+#if defined(__GFX11__)
+        if (d.c1 == DC_E8P) apply_codec(std::integral_constant<int, DC_E8P>{});
+        else apply_codec(std::integral_constant<int, DC_S3>{});
+#else
+        apply_codec(d.c1);
+#endif
     }
 
     #pragma unroll
@@ -352,7 +442,10 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m = mi * 16 + ncx_tok(i, hh);
-            if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = facc[mi][i];
+            if (m < cnt) {
+                const int row = packed ? s0 + m : order[s0 + m];
+                h[(size_t)row * ROWS + r0 + n] = facc[mi][i];
+            }
         }
     }
 #endif
@@ -363,19 +456,28 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
 // Grid: (4096 / 1024 = 4, np), Block: 256 (8 warps x 128 elements). Zero shared memory.
 __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-    const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int ch = blockIdx.x * 8 + warp;  // 0..31
-    const bool fw = (tab[ids[p]].flags & 2) != 0;
-    const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + ch * 128 + lane * 4);
-    float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
-    if (fw) warp_fwht128(v, lane);
-    float sc;
-    uint32_t wh, wl;
-    sm86q::quant128<false>(v, sc, wh, wl);
-    *reinterpret_cast<uint32_t*>(aq + (size_t)p * 4096 + ch * 128 + lane * 4) = wh;
-    if (lane == 0) asc[(size_t)p * 32 + ch] = sc;
+    const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc,
+    const int* __restrict__ live = nullptr) {
+    // A layer-major batch visits the same token ids once per table.
+    // W1 has only populated rows for experts in the current table.
+    const int count = live ? *live : (int)gridDim.y;
+    for (int row = blockIdx.y; row < count; row += gridDim.y) {
+        // Keep packed rows in expert order through both projections.
+        // Only the flag lookup and final output need the pair number.
+        const int p = pl ? pl[row] : row;
+        const int slot = live ? row : p;
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int ch = blockIdx.x * 8 + warp;  // 0..31
+        const bool fw = (tab[ids[p]].flags & 2) != 0;
+        const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)slot * 4096 + ch * 128 + lane * 4);
+        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+        if (fw) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<false>(v, sc, wh, wl);
+        *reinterpret_cast<uint32_t*>(aq + (size_t)slot * 4096 + ch * 128 + lane * 4) = wh;
+        if (lane == 0) asc[(size_t)slot * 32 + ch] = sc;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -388,7 +490,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
-    float* __restrict__ y) {
+    float* __restrict__ y, bool packed = false) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 16 * NT_M;
     const int it = blockIdx.y;
@@ -416,7 +518,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
             const int q = idx >> 5;            // 0..GM-1
             const int c16 = idx & 31;          // 0..31 (16-byte chunks)
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (q < cnt) v = *reinterpret_cast<const uint4*>(aq + (size_t)order[s0 + q] * COLS + kt * KT + c16 * 16);
+            if (q < cnt) v = *reinterpret_cast<const uint4*>(aq + (size_t)(packed ? s0 + q : order[s0 + q]) * COLS + kt * KT + c16 * 16);
 #if defined(__GFX12__)
             const int c8_0 = c16 * 2, c8_1 = c16 * 2 + 1;
             *reinterpret_cast<uint2*>(xs + q * KT + ((c8_0 ^ (q & 15)) << 3)) = make_uint2(v.x, v.y);
@@ -427,14 +529,18 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
         }
         for (int idx = tid; idx < GM * 4; idx += 256) {
             const int q = idx >> 2, c4 = idx & 3;
-            xsc[q * 4 + c4] = (q < cnt) ? asc[(size_t)order[s0 + q] * 32 + kt * 4 + c4] : 0.f;
+            xsc[q * 4 + c4] = (q < cnt) ? asc[(size_t)(packed ? s0 + q : order[s0 + q]) * 32 + kt * 4 + c4] : 0.f;
         }
         __syncthreads();
 
         if (d.c2 == DC_MX) {
             const uint8_t* wb = base;
             const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
+#if defined(__GFX11__)
+            #pragma unroll (NT_M == 2 ? 4 : 2)
+#else
             #pragma unroll 1
+#endif
             for (int lk32 = 0; lk32 < KT; lk32 += 32) {
                 const int gk32 = kt * KT + lk32;
                 const uint32_t e = sb[(size_t)row * (COLS >> 5) + (gk32 >> 5)];
@@ -469,69 +575,72 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
                 }
             }
         } else {
-            const int code = d.c2;
-            #pragma unroll 1
-            for (int sl = 0; sl < 2; ++sl) {
-                const int sbi = kt * 2 + sl;
-                #pragma unroll 1
-                for (int sb64 = 0; sb64 < 4; ++sb64) {
-                    const int lk64 = sl * 256 + sb64 * 64;
-                    SbRaw rr[4 * NCX_CPT];
-                    #pragma unroll
-                    for (int t = 0; t < 4; ++t)
-                        #pragma unroll
-                        for (int u = 0; u < NCX_CPT; ++u)
-                            sb_load1(code, base, ROWS, COLS, row, sbi, sb64 * 8 + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
-                    if (code == DC_E8P) {
-                        #pragma unroll
-                        for (int i = 0; i < 4 * NCX_CPT; ++i) sb_load2(DC_E8P, rr[i], e8p);
-                    }
-                    const float wsc = (code == DC_S3) ? (0.5f * rr[0].eff) : rr[0].eff;
-                    ncx_i8 itile[NT_M];
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-
+            auto apply_codec = [&](auto kind) {
+                // As for W1, keep the four decoded chunks in registers.
 #if defined(__GFX11__)
-                    #pragma unroll 2
+                constexpr int code = decltype(kind)::value;
 #else
-                    #pragma unroll
+                const int code = kind;
 #endif
-                    for (int t = 0; t < 4; ++t) {
-                        const int lk_off = lk64 + 16 * t;
+                #pragma unroll 1
+                for (int sl = 0; sl < 2; ++sl) {
+                    const int sbi = kt * 2 + sl;
+#if defined(__GFX11__)
+                    #pragma unroll (NT_M == 1 ? 4 : 2)
+#else
+                    #pragma unroll 1
+#endif
+                    for (int sb64 = 0; sb64 < 4; ++sb64) {
+                        const int lk64 = sl * 256 + sb64 * 64;
+                        SbRaw rr[4];
+                        #pragma unroll
+                        for (int t = 0; t < 4; ++t)
+                            sb_load1(code, base, ROWS, COLS, row, sbi, sb64 * 8 + 2 * t + hh, rr[t]);
+                        if (code == DC_E8P) {
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) sb_load2(DC_E8P, rr[i], e8p);
+                        }
+                        const float wsc = (code == DC_S3) ? (0.5f * rr[0].eff) : rr[0].eff;
+                        ncx_i8 itile[NT_M];
+                        #pragma unroll
+                        for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+                        #pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            const int lk_off = lk64 + 16 * t;
+                            int w0, w1;
+                            ncx_dec8_i8_sk(code, rr[t], w0, w1);
+                            const ncx_ifrag b = ncx_join8(w0, w1, hh);
 #if defined(__GFX12__)
-                        int w0, w1;
-                        ncx_dec8_i8_sk(code, rr[t], w0, w1);
-                        const ncx_ifrag b = {w0, w1};
-                        __builtin_amdgcn_s_setprio(1);
-                        #pragma unroll
-                        for (int mi = 0; mi < NT_M; ++mi) {
-                            const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
-                            itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                        }
-                        __builtin_amdgcn_s_setprio(0);
-#else
-                        int w0, w1, w2, w3;
-                        ncx_dec8_i8_sk(code, rr[2 * t], w0, w1);
-                        ncx_dec8_i8_sk(code, rr[2 * t + 1], w2, w3);
-                        const ncx_ifrag b = {w0, w1, w2, w3};
-                        #pragma unroll
-                        for (int mi = 0; mi < NT_M; ++mi) {
-                            const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
-                            itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                        }
+                            __builtin_amdgcn_s_setprio(1);
 #endif
-                    }
-                    const int c4 = lk64 >> 7;
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) {
+                            #pragma unroll
+                            for (int mi = 0; mi < NT_M; ++mi) {
+                                const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
+                                itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
+                            }
+#if defined(__GFX12__)
+                            __builtin_amdgcn_s_setprio(0);
+#endif
+                        }
+                        const int c4 = lk64 >> 7;
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const int q = mi * 16 + ncx_tok(i, hh);
-                            facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[mi][i]);
+                        for (int mi = 0; mi < NT_M; ++mi) {
+                            #pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const int q = mi * 16 + ncx_tok(i, hh);
+                                facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[mi][i]);
+                            }
                         }
                     }
                 }
-            }
+            };
+#if defined(__GFX11__)
+            if (d.c2 == DC_E8P) apply_codec(std::integral_constant<int, DC_E8P>{});
+            else apply_codec(std::integral_constant<int, DC_S3>{});
+#else
+            apply_codec(d.c2);
+#endif
         }
     }
 

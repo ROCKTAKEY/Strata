@@ -74,6 +74,60 @@ static size_t ncx_ckpt_layer_bytes(const Engine& e) {
     return (size_t)(e.gdp_dq() + e.gdp_dk() + e.gdp_dv()) * 3 * 2 + (size_t)e.gdp_heads() * GDP_V * GDP_QK * 4;
 }
 
+// Save all 32 GDP layers in one host transfer without changing their
+// allocations. Changing the GPU footprint changes the number of resident
+// experts and can move work between the CPU and the GPU.
+#if defined(STRATA_USE_HIP)
+struct NcxGdpBuffers { uint4* ptr[32][4]; };
+
+template<bool Restore>
+__global__ void k_ncx_checkpoint(NcxGdpBuffers state, uint4* buffer) {
+    constexpr int q = DQ * 6 / 16, k = q + DK * 6 / 16, v = k + DV * 6 / 16;
+    constexpr int stride = v + GDP_HEADS * GDP_V * GDP_QK * 4 / 16;
+    static_assert(DQ % 8 == 0 && DK % 8 == 0 && DV % 8 == 0);
+    const int layer = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= stride) return;
+    const int part = i < q ? 0 : i < k ? 1 : i < v ? 2 : 3;
+    const int off = i < q ? 0 : i < k ? q : i < v ? k : v;
+    auto* p = state.ptr[layer][part] + (i - off);
+    if constexpr (Restore) *p = buffer[layer * stride + i];
+    else buffer[layer * stride + i] = *p;
+}
+#endif
+
+template<bool Restore, typename Byte>
+static bool ncx_checkpoint_copy(Engine& e, Byte* host, size_t bytes) {
+#if defined(STRATA_USE_HIP)
+    // The expert intermediates are idle between forward calls. Stay off
+    // the borrowed prefill arena, whose pointers have a shorter lifetime.
+    if (e.batch_slots > 1 || e.nxt || e.tp_peer || e.gdp_heads() != GDP_HEADS || !e.xs.compact_rdna3 || !e.xs.h || e.pp_on ||
+        bytes != 32 * ncx_ckpt_layer_bytes(e) ||
+        bytes > (size_t)e.Tmax * TOPK * IDIM * sizeof(float)) return false;
+    NcxGdpBuffers state;
+    int i = 0;
+    for (auto& l : e.L) {
+        if (l.mixer != 1) continue;
+        if (i >= 32) return false;
+        state.ptr[i][0] = reinterpret_cast<uint4*>(l.gdp.q_conv);
+        state.ptr[i][1] = reinterpret_cast<uint4*>(l.gdp.k_conv);
+        state.ptr[i][2] = reinterpret_cast<uint4*>(l.gdp.v_conv);
+        state.ptr[i][3] = reinterpret_cast<uint4*>(l.gdp.ssm);
+        ++i;
+    }
+    if (i != 32) return false;
+
+    auto* tmp = reinterpret_cast<uint4*>(e.xs.h);
+    const dim3 grid((ncx_ckpt_layer_bytes(e) / 16 + 255) / 256, 32);
+    if constexpr (Restore) CK(cudaMemcpyAsync(tmp, host, bytes, cudaMemcpyHostToDevice, e.st));
+    k_ncx_checkpoint<Restore><<<grid, 256, 0, e.st>>>(state, tmp);
+    if constexpr (!Restore) CK(cudaMemcpyAsync(host, tmp, bytes, cudaMemcpyDeviceToHost, e.st));
+    return true;
+#else
+    return false;
+#endif
+}
+
 static size_t ncx_ckpt_stage_bytes(const Engine& e) {
     return ncx_ckpt_layer_bytes(e) * (size_t)std::count_if(e.L.begin(), e.L.end(), [](const Layer& l) { return l.mixer == 1; });
 }
@@ -83,6 +137,7 @@ static size_t ncx_expected_ckpt_bytes(const Engine& e) {
 }
 
 static void ncx_ckpt_save_stage(Engine& e, uint8_t* b, int slot = 0) {
+    if (slot == 0 && ncx_checkpoint_copy<false>(e, b, ncx_ckpt_stage_bytes(e))) { CK(cudaStreamSynchronize(e.st)); return; }
     const size_t dq6 = (size_t)e.gdp_dq() * 6;
     const size_t dk6 = (size_t)e.gdp_dk() * 6;
     const size_t dv6 = (size_t)e.gdp_dv() * 6;
@@ -129,6 +184,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0, bool mtp_has_prev
 }
 
 static void ncx_ckpt_restore_stage(Engine& e, const NcxCkpt& c, size_t& off, int slot = 0) {
+    if (slot == 0 && !off && ncx_checkpoint_copy<true>(e, c.blob.data(), c.blob.size())) { off = c.blob.size(); return; }
     const size_t dq6 = (size_t)e.gdp_dq() * 6;
     const size_t dk6 = (size_t)e.gdp_dk() * 6;
     const size_t dv6 = (size_t)e.gdp_dv() * 6;
@@ -1079,12 +1135,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 return;
             }
         }
+        NcxCkpt c;
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
+            if (e.xs.compact_rdna3) c.blob.swap(cks[v].blob);
             cks.erase(cks.begin() + (long)v);
         }
-        NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
         ncx_ckpt_save(e, c, 0, mtp_has_prev);

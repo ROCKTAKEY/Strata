@@ -1756,11 +1756,16 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
         k_gdp_scan_prompt_v70<<<dim3(H, 2), 1024, 0, st>>>(d_fused, s_gates[dev], ssm, d_o, T, H);
     } else
 #else
-    (void)wy_ws; (void)wy_ws_bytes;
     static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
     if constexpr (HEADS == 24) {
         if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
             // RDNA4 (gfx1200/1201): native BF16 WMMA chunk-16 WY scan (NCX_GDP_SCAN=3 selects upstream wave scan)
+            if (g_probe) g_probe("g_scan");
+            const int total_heads = T * H;
+            k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+            return;
+        } else if (!scan_env && wy_ws && wy_ws_bytes >= sizeof(GdpScanBlock) * H && T >= 32) {
+            scan_split(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, wy_ws, wy_ws_bytes, st);
             if (g_probe) g_probe("g_scan");
             const int total_heads = T * H;
             k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);

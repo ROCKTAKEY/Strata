@@ -15,6 +15,7 @@ struct ExpDesc {
 };
 
 struct ExpertScratch {
+    bool compact_rdna3 = false;
     float* zp = nullptr;  // [T,768]
     float* zh = nullptr;  // [T,768]
     float* h = nullptr;   // [P,4096]
@@ -44,6 +45,8 @@ void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA expert
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 bool reserve_expert_verify();  // current device: allocate the T = 2..8 GGUF verify buffers now; cudaMalloc inside a graph capture invalidates it
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
+bool launch_expert_step(const ExpDesc* host_table, const int* host_ids, int topk, float clamp_scale,
+                        const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
@@ -62,7 +65,7 @@ void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int 
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);
 bool gemv_fused_supported(int K);
 int gemv_bench_main();
-void set_gemm_wmma(bool on);  // AMD: native Wave32 INT8 WMMA / RDNA2 fdot2 GEMM for M > 8 (ncx_hip_gemm.cuh)
+void set_gemm_wmma(bool on, bool compact = false);  // AMD: native Wave32 INT8 WMMA / RDNA2 fdot2 GEMM for M > 8 (ncx_hip_gemm.cuh)
 void set_hip_lds_tb(int mode);  // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (0=off, 1=M>=2, 2=M>=1)
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st);
 bool launch_gemm_q8_wmma_act_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, __nv_bfloat16* y, cudaStream_t st);
@@ -153,7 +156,7 @@ bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfl
                                       int sm_ver, cudaStream_t st);
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
-void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st, bool compact);
 bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,

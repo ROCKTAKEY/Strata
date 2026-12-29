@@ -709,6 +709,102 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 #endif
 }
 
+// Native Compact short S8 projections on gfx1101. Cover the prompt with
+// one tile along M. Each workgroup streams a strip of output columns,
+// prefetching the next 64 weights while the current tile is in LDS.
+// Accumulate the four integer products per scale before the FP32 FMA,
+// in exactly the same K order as the regular kernels.
+template <int BM, int BN, int TM, int TN>
+__global__ void __launch_bounds__((BM / TM) * (BN / TN) / 8) k_compact_i8(
+    const int8_t* __restrict__ w, const float* __restrict__ ws,
+    const int8_t* __restrict__ a, const float* __restrict__ as,
+    int M, int N, int K, __nv_bfloat16* __restrict__ out) {
+#if defined(__gfx1101__)
+    constexpr int WM = 16 * TM, WN = 16 * TN;
+    constexpr int threads = (BM / WM) * (BN / WN) * 32;
+    constexpr int LA = (4 * BM + threads - 1) / threads;
+    constexpr int LB = (4 * BN + threads - 1) / threads;
+    static_assert(BM % WM == 0 && BN % WN == 0 && threads >= BM + BN);
+    const int tid = threadIdx.x, lane = tid & 31, r = lane & 15, wave = tid >> 5;
+    const int m = (wave / (BN / WN)) * WM, n = (wave % (BN / WN)) * WN;
+    const int col = blockIdx.x * BN;
+    __shared__ uint4 sa[BM][5], sw[BN][5];
+    __shared__ float scale[BM + BN];
+    float acc[TM][TN][8] = {};
+    uint4 va[LA], vw[LB];
+    auto load = [&](int k) {
+        #pragma unroll
+        for (int i = 0; i < LA; ++i) {
+            const int u = (tid + i * threads) >> 2;
+            va[i] = u < M ? *reinterpret_cast<const uint4*>(a + (size_t)u * K + k + (tid & 3) * 16) : make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int i = 0; i < LB; ++i) {
+            const int v = col + ((tid + i * threads) >> 2);
+            vw[i] = v < N ? *reinterpret_cast<const uint4*>(w + (size_t)v * K + k + (tid & 3) * 16) : make_uint4(0, 0, 0, 0);
+        }
+        if (tid < BM) return tid < M ? as[(size_t)tid * (K / 128) + k / 128] : 0.f;
+        const int v = col + tid - BM;
+        return tid < BM + BN && v < N ? ws[(size_t)v * (K / 64) + k / 64] : 0.f;
+    };
+    float factor = load(0);
+    #pragma unroll 1
+    for (int k = 0; k < K; k += 64) {
+        #pragma unroll
+        for (int i = 0; i < LA; ++i)
+            if (tid + i * threads < 4 * BM) sa[(tid + i * threads) >> 2][tid & 3] = va[i];
+        #pragma unroll
+        for (int i = 0; i < LB; ++i)
+            if (tid + i * threads < 4 * BN) sw[(tid + i * threads) >> 2][tid & 3] = vw[i];
+        if (tid < BM + BN) scale[tid] = factor;
+        __syncthreads();
+        if (k + 64 < K) factor = load(k + 64);
+        v8i32 dot[TM][TN] = {};
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const auto x = *reinterpret_cast<const v4i32*>(&sa[m + i * 16 + r][s]);
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const auto y = *reinterpret_cast<const v4i32*>(&sw[n + j * 16 + r][s]);
+                    dot[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, y, dot[i][j], false);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i)
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const float x = scale[m + i * 16 + (lane >> 4) + 2 * t];
+                #pragma unroll
+                for (int j = 0; j < TN; ++j)
+                    acc[i][j][t] = fmaf((float)dot[i][j][t], x * scale[BM + n + j * 16 + r], acc[i][j][t]);
+            }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < TM; ++i)
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int v = col + n + j * 16 + r;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int u = m + i * 16 + (lane >> 4) + 2 * t;
+                if (u < M && v < N) out[(size_t)u * N + v] = cvt_out<__nv_bfloat16>(acc[i][j][t]);
+            }
+        }
+#endif
+}
+
+template <int BM, int BN, int TM, int TN>
+static void compact_i8(const void* w, const float* ws, const int8_t* a, const float* as,
+                       int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    constexpr int threads = (BM / TM) * (BN / TN) / 8;
+    k_compact_i8<BM, BN, TM, TN><<<(N + BN - 1) / BN, threads, 0, st>>>(
+        static_cast<const int8_t*>(w), ws, a, as, M, N, K, y);
+}
+
 // Per-device persistent workspace for HIP trunk prefill GEMM (multi-GPU safe for #12376)
 struct HipGemmWs {
     int8_t* ah = nullptr;
@@ -717,6 +813,7 @@ struct HipGemmWs {
     size_t ah_cap = 0, asc_cap = 0, xh_cap = 0;
 };
 static HipGemmWs g_gemm_ws[16];
+static bool g_compact_i8 = false;
 static int g_gemm_wmma_on = 0;  // controlled by arch table / NCX_WMMA_GEMM
 static int g_hip_arch_gen[16] = {};  // per-device: 12 = RDNA4, 11 = RDNA3/3.5, 10 = RDNA2
 
@@ -764,6 +861,20 @@ static bool launch_hip_gemm_impl(
         if (act) k_hip_xq_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
         else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
 
+        if constexpr (CODE == DC_S8 && std::is_same_v<OutT, __nv_bfloat16>) {
+            if (g_compact_i8 && M <= 128 &&
+                ((K == 3072 && (N == 18528 || N == 12288 || N == 4096)) ||
+                 (N == 3072 && (K == 1536 || K == 4096 || K == 12288)))) {
+                if (M <= 32) compact_i8<32, 32, 1, 1>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else if (M <= 48 && N >= 12288) compact_i8<48, 64, 3, 1>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else if (M <= 48) compact_i8<48, 64, 1, 2>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else if (M <= 64 && N == 18528) compact_i8<64, 64, 1, 2>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else if (M <= 64) compact_i8<64, 64, 1, 4>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else if (M <= 96) compact_i8<96, 64, 3, 1>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                else compact_i8<128, 64, 2, 2>(w_raw, w_sc, ws.ah, ws.asc, M, N, K, y, st);
+                return true;
+            }
+        }
         if (M <= 16) {
             dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 15) / 16));
             k_gemm_i8_wmma_16x64<CODE, OutT><<<grid, 128, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.ah, ws.asc, M, N, K, y);
@@ -795,7 +906,10 @@ static bool launch_hip_gemm_impl(
 
 }  // namespace hipgemm
 
-void set_gemm_wmma(bool on) { hipgemm::g_gemm_wmma_on = on ? 1 : 0; }
+void set_gemm_wmma(bool on, bool compact) {
+    hipgemm::g_gemm_wmma_on = on ? 1 : 0;
+    hipgemm::g_compact_i8 = compact;
+}
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st) {
     return hipgemm::launch_hip_gemm_impl<DC_S8, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, false, 0.f, y, st);
 }

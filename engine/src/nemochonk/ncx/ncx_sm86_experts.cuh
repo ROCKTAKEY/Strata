@@ -34,7 +34,7 @@ namespace sm86q {
 // (PRMT sign-replicate mode, selector bit 3, yields 0 for negative nibbles); n = the same table in offset form (0x80 - v) selected for
 // negative nibbles only (the selector is flipped by xor 0x8888); y = p | n; bit 7 of the negative bytes comes from bit 6 of y.
 #if defined(STRATA_USE_HIP)
-// AMD: v_perm_b32 through __byte_perm + a SWAR sign flip (ncx_codec.cuh e2m1x2_4): the same 4 x (2 * E2M1) int8 values
+// AMD: four signed bytes holding 2 * E2M1, including both encodings of zero.
 __device__ __forceinline__ int mx4_i8(uint32_t x) { return (int)e2m1x2_4(x); }
 #else
 __device__ __forceinline__ int mx4_i8(uint32_t x) {
@@ -201,8 +201,23 @@ __device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, u
         }
 }
 
-template <bool X16>
-__global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+// A single decode step has ten known descriptors on the host.
+// Passing that small list directly avoids an 8 KiB transfer for the
+// 512-entry table and two dependent device reads for each matrix.
+struct Step {
+    ExpDesc desc[10];
+};
+
+__device__ __forceinline__ ExpDesc exp_at(const ExpDesc* table, const int* ids, int p) {
+    return table[ids[p]];
+}
+
+__device__ __forceinline__ ExpDesc exp_at(const Step& step, const int*, int p) {
+    return step.desc[p];
+}
+
+template <bool X16, typename Table>
+__global__ void __launch_bounds__(256) k_w1q(Table tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float clamp_scale,
                                              int8_t* __restrict__ aq, float* __restrict__ asc, int p_off = 0) {
     constexpr int COLS = 768;
@@ -211,14 +226,15 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int idx = (int)blockIdx.y + p_off;
+    constexpr bool single = std::is_same_v<Table, Step>;
+    const int idx = (int)(single ? blockIdx.x : blockIdx.y) + p_off;
     const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
-    const ExpDesc d = tab[ids[p]];
+    const ExpDesc d = exp_at(tab, ids, p);
     if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c1 == DC_S3) init_s3_lut(lut);
-    const int chunk = blockIdx.x;
+    const int chunk = single ? blockIdx.y : blockIdx.x;
     // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
     const bool mx = d.c1 == DC_MX;
     uint32_t wvn[4][3], evn[4][3];
@@ -386,31 +402,44 @@ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, co
     }
 }
 
-template <int RW, bool X16>
-__global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+template <int RW, bool X16, typename Table>
+__global__ void __launch_bounds__(256) k_w2q(Table tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
                                              float* __restrict__ y, int p_off = 0) {
     constexpr int ROWS = 768, COLS = 4096;
-    __shared__ __align__(16) int8_t xq[COLS];
-    __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
-    __shared__ float xsc[32];
+    __shared__ __align__(16) int8_t hq[COLS];
+    __shared__ __align__(16) int8_t hr[X16 ? COLS : 16];
+    __shared__ float hsc[32];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int idx = (int)blockIdx.y + p_off;
+    constexpr bool single = std::is_same_v<Table, Step>;
+    const int idx = (int)(single ? blockIdx.x : blockIdx.y) + p_off;
     const int p = pl ? pl[idx] : idx;
-    const ExpDesc d = tab[ids[p]];
+    const ExpDesc d = exp_at(tab, ids, p);
     if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c2 == DC_S3) init_s3_lut(lut);
-    const int r0 = blockIdx.x * (8 * RW) + warp * RW;
+    const int r0 = (single ? blockIdx.y : blockIdx.x) * (8 * RW) + warp * RW;
     // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
     const bool mx = d.c2 == DC_MX;
     uint32_t wa[RW][8], ea[RW][8];
     if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
     const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
-    *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
-    if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
-    if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
-    __syncthreads();
+    // On a single decode step the activation row is small enough to
+    // share through cache. Only the S3 lookup table needs a barrier.
+    const int8_t* xq = ap;
+    const int8_t* xr = ap + 4096;
+    const float* xsc = asc + (size_t)p * 32;
+    if constexpr (single) {
+        if (d.c2 == DC_S3) __syncthreads();
+    } else {
+        *reinterpret_cast<uint4*>(hq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
+        if constexpr (X16) *reinterpret_cast<uint4*>(hr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
+        if (threadIdx.x < 32) hsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
+        __syncthreads();
+        xq = hq;
+        xr = hr;
+        xsc = hsc;
+    }
     float acc[RW];
     #pragma unroll
     for (int j = 0; j < RW; ++j) acc[j] = 0.f;
@@ -429,7 +458,8 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
 }
 
 // mode: g_expert_mode (kbench: 1 = first matrix only, 2 = second only); i8: 1 = int8 activations, 2 = 16-bit (two int8 planes)
-inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
+template <typename Table>
+inline void launch_pairs_q(Table tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                            ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
     if (mode != 2) {
         for (int p0 = 0; p0 < np; p0 += 65535) {

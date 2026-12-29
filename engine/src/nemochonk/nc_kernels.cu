@@ -856,17 +856,7 @@ __device__ __forceinline__ uint4 nc_ld_cs_u4(const uint4* src) {
 #endif
 }
 
-template <typename OutT>
-__global__ void __launch_bounds__(128, 4)
-k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
-               const __nv_bfloat16* __restrict__ W,
-               OutT* __restrict__ C,
-               int N, int K) {
-    const int warp_in_blk = threadIdx.x >> 5;
-    const int lane        = threadIdx.x & 31;
-    const int row         = blockIdx.x * 4 + warp_in_blk;
-    if (row >= N) return;
-
+__device__ __forceinline__ float bf16_dot_row(const __nv_bfloat16* A, const __nv_bfloat16* W, int row, int lane, int K) {
     const int K8 = K >> 3;
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
     const uint4* a_row = reinterpret_cast<const uint4*>(A);
@@ -886,12 +876,49 @@ k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
         acc0 = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc0))));
         acc1 = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, acc1))));
     }
-    float s = warp_reduce_sum(acc0 + acc1);
+    return warp_reduce_sum(acc0 + acc1);
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(128, 4)
+k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
+               const __nv_bfloat16* __restrict__ W,
+               OutT* __restrict__ C,
+               int N, int K) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row         = blockIdx.x * 4 + warp_in_blk;
+    if (row >= N) return;
+
+    const float s = bf16_dot_row(A, W, row, lane, K);
     if (lane == 0) {
         if constexpr (std::is_same_v<OutT, __nv_bfloat16>) C[row] = nc_f32_to_bf16_dev(s);
         else C[row] = s;
     }
 }
+
+#if defined(STRATA_USE_HIP)
+// Share the launch, with the two original accumulation chains and
+// conversions. The router logits stay in FP32 until top-k selection.
+__global__ void __launch_bounds__(128,4)
+k_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
+                  int N, int D, int K) {
+    const int i = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (i >= N + D) return;
+    const bool gate_row = i < N;
+    const float dot = bf16_dot_row(x, gate_row ? gate : down, gate_row ? i : i-N, lane, K);
+    if (lane == 0) {
+        if (gate_row) router[i] = dot;
+        else latent[i-N] = nc_f32_to_bf16_dev(dot);
+    }
+}
+
+void nc_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
+                        int N, int D, int K, cudaStream_t st) {
+    k_compact_project<<<(N+D+3)/4,128,0,st>>>(x, gate, down, router, latent, N, D, K);
+}
+#endif
 
 template <typename OutT, int M_CONST>
 __global__ void __launch_bounds__(128, 4)
@@ -4007,6 +4034,117 @@ __device__ __forceinline__ bool better_pair(float v_a, int i_a, float v_b, int i
     if (!va) return false;
     return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
+
+#if defined(STRATA_USE_HIP)
+// Native Compact uses 512 sigmoid scores with additive bias and ten
+// winners. Both paths order exact ties by expert id, then normalize the
+// original (unbiased) scores by adding them in selection order.
+__device__ __forceinline__ float compact_router_key(const float* logits, const float* bias,
+                                                    float* scores, int id) {
+    float b = bias ? bias[id] : 0.0f;
+    if (nc_f32_isnan_bits(b)) b = 0.0f;
+    scores[id] = nc_safe_sigmoid(logits[id]);
+    return nc_sanitize_router_key(scores[id] + b);
+}
+
+__device__ __forceinline__ void compact_router_write(int id, float score, int lane, float scale,
+                                                      int32_t* ids, float* weights) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) sum += __shfl_sync(0xffffffffu, score, k);
+    if (lane < 10) {
+        const float inv = sum > 0.0f ? scale / sum : 0.0f;
+        ids[blockIdx.x * 10 + lane] = id;
+        weights[blockIdx.x * 10 + lane] = score * inv;
+    }
+}
+
+template <int Step>
+__device__ __forceinline__ void compact_merge(float& key, int& id, int lane, bool descending) {
+    const float other = __shfl_xor_sync(0xffffffffu, key, Step);
+    const int index = __shfl_xor_sync(0xffffffffu, id, Step);
+    const bool better = other > key || (other == key && index < id);
+    const bool take_high = descending == ((lane & Step) == 0);
+    if (better == take_high) { key = other; id = index; }
+    if constexpr (Step > 1) compact_merge<Step / 2>(key, id, lane, descending);
+}
+
+// For small batches use a block per token. Sort each wave, then merge
+// adjacent top-16 lists in opposite directions as bitonic sequences.
+// The lower 16 entries in a sorted wave cannot be among the final ten.
+__global__ void __launch_bounds__(512) k_compact_router_block(
+        const float* logits, const float* bias, int32_t* ids, float* weights, float scale) {
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    __shared__ float scores[512], keys[2][256];
+    __shared__ int indices[2][256];
+    int id = tid;
+    float key = compact_router_key(logits + blockIdx.x * 512, bias, scores, id);
+    compact_merge<1>(key, id, lane, !(lane & 2));
+    compact_merge<2>(key, id, lane, !(lane & 4));
+    compact_merge<4>(key, id, lane, !(lane & 8));
+    compact_merge<8>(key, id, lane, !(lane & 16));
+    compact_merge<16>(key, id, lane, true);
+    int dst = 0;
+    #pragma unroll
+    for (int n = 256; n >= 32; n >>= 1) {
+        if (tid < 2 * n && lane < 16) {
+            const int at = (wave / 2) * 32 + ((wave & 1) ? 31 - lane : lane);
+            keys[dst][at] = key;
+            indices[dst][at] = id;
+        }
+        __syncthreads();
+        if (tid < n) {
+            key = keys[dst][tid];
+            id = indices[dst][tid];
+            compact_merge<16>(key, id, lane, true);
+        }
+        dst ^= 1;
+    }
+    if (tid < 32) compact_router_write(id, scores[id], lane, scale, ids, weights);
+}
+
+// For prefill each wave can handle a full row independently. Reduce
+// the key first and the lowest matching id second. Sanitized keys are
+// finite, so negative infinity marks only previously selected entries.
+__global__ void __launch_bounds__(32) k_compact_router_wave(
+        const float* logits, const float* bias, int32_t* ids, float* weights, float scale) {
+    const int lane = threadIdx.x;
+    __shared__ float scores[512];
+    float keys[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j)
+        keys[j] = compact_router_key(logits + blockIdx.x * 512, bias, scores, lane + 32 * j);
+    int id = 0;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        float best = keys[0];
+        #pragma unroll
+        for (int j = 1; j < 16; ++j) best = fmaxf(best, keys[j]);
+        #pragma unroll
+        for (int m = 16; m; m >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, m));
+        int index = 512;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j)
+            if (keys[j] == best) index = lane + 32 * j;
+        #pragma unroll
+        for (int m = 16; m; m >>= 1) index = min(index, __shfl_xor_sync(0xffffffffu, index, m));
+        if (k == lane) id = index;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (index == lane + 32 * j) keys[j] = -INFINITY;
+    }
+    __syncthreads();
+    compact_router_write(id, scores[id], lane, scale, ids, weights);
+}
+
+void nc_compact_router_topk(const float* logits, const float* bias, int32_t* ids, float* weights,
+                            int rows, float scale, cudaStream_t stream) {
+    if (rows <= 128)
+        k_compact_router_block<<<rows, 512, 0, stream>>>(logits, bias, ids, weights, scale);
+    else
+        k_compact_router_wave<<<rows, 32, 0, stream>>>(logits, bias, ids, weights, scale);
+}
+#endif
 
 __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       const float* __restrict__ biases,
