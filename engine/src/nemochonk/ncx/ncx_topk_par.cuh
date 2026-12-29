@@ -135,6 +135,19 @@ static bool launch_topk_par(
     uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
     static const bool tkp_on = !std::getenv("NCX_TOPK_PAR") || std::atoi(std::getenv("NCX_TOPK_PAR")) != 0;
     if (!tkp_on) return false;
+#if defined(STRATA_USE_HIP)
+    // For Compact decode and short verification windows on gfx1101, one
+    // block per row avoids a serial bin search or nine separate launches.
+    // Keep the wider histogram for long rows and the parallel path above 64K.
+    if (hipgemm::g_compact_i8 && T > 0 && T <= 8 && topk == 2048 &&
+        stride == pos_start + T && stride > topk && stride <= 65536) {
+        if (stride <= 16384)
+            k_compact_stable<1024, 8, 8, 4><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else
+            k_compact_stable<1024, 4, 11, 16><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        return true;
+    }
+#endif
     const int chunks = (pos_start + T + TKP_CHUNK - 1) / TKP_CHUNK;
     if (T <= 0 || T > 8 || topk <= 0 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS ||
         !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
