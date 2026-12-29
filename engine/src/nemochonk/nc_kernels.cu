@@ -4073,7 +4073,7 @@ __device__ __forceinline__ void compact_merge(float& key, int& id, int lane, boo
 // adjacent top-16 lists in opposite directions as bitonic sequences.
 // The lower 16 entries in a sorted wave cannot be among the final ten.
 __global__ void __launch_bounds__(512) k_compact_router_block(
-        const float* logits, const float* bias, int32_t* ids, float* weights, float scale) {
+        const float* logits, const float* bias, int32_t* ids, float* weights, float scale, int32_t* mapped_ids) {
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     __shared__ float scores[512], keys[2][256];
     __shared__ int indices[2][256];
@@ -4100,6 +4100,7 @@ __global__ void __launch_bounds__(512) k_compact_router_block(
         }
         dst ^= 1;
     }
+    if (mapped_ids && tid < 10) mapped_ids[blockIdx.x * 10 + tid] = id;
     if (tid < 32) compact_router_write(id, scores[id], lane, scale, ids, weights);
 }
 
@@ -4138,9 +4139,9 @@ __global__ void __launch_bounds__(32) k_compact_router_wave(
 }
 
 void nc_compact_router_topk(const float* logits, const float* bias, int32_t* ids, float* weights,
-                            int rows, float scale, cudaStream_t stream) {
+                            int rows, float scale, cudaStream_t stream, int32_t* mapped_ids) {
     if (rows <= 128)
-        k_compact_router_block<<<rows, 512, 0, stream>>>(logits, bias, ids, weights, scale);
+        k_compact_router_block<<<rows, 512, 0, stream>>>(logits, bias, ids, weights, scale, mapped_ids);
     else
         k_compact_router_wave<<<rows, 32, 0, stream>>>(logits, bias, ids, weights, scale);
 }
