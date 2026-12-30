@@ -4060,13 +4060,13 @@ __device__ __forceinline__ void compact_router_write(int id, float score, int la
 }
 
 template <int Step>
-__device__ __forceinline__ void compact_merge(float& key, int& id, int lane, bool descending) {
-    const float other = __shfl_xor_sync(0xffffffffu, key, Step);
-    const int index = __shfl_xor_sync(0xffffffffu, id, Step);
-    const bool better = other > key || (other == key && index < id);
+__device__ __forceinline__ void compact_merge(uint64_t& value, int lane, bool descending) {
+    const uint32_t hi = __shfl_xor_sync(0xffffffffu, (uint32_t)(value >> 32), Step);
+    const uint32_t lo = __shfl_xor_sync(0xffffffffu, (uint32_t)value, Step);
+    const uint64_t other = ((uint64_t)hi << 32) | lo;
     const bool take_high = descending == ((lane & Step) == 0);
-    if (better == take_high) { key = other; id = index; }
-    if constexpr (Step > 1) compact_merge<Step / 2>(key, id, lane, descending);
+    if ((other > value) == take_high) value = other;
+    if constexpr (Step > 1) compact_merge<Step / 2>(value, lane, descending);
 }
 
 // For small batches use a block per token. Sort each wave, then merge
@@ -4075,31 +4075,34 @@ __device__ __forceinline__ void compact_merge(float& key, int& id, int lane, boo
 __global__ void __launch_bounds__(512) k_compact_router_block(
         const float* logits, const float* bias, int32_t* ids, float* weights, float scale, int32_t* mapped_ids) {
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    __shared__ float scores[512], keys[2][256];
-    __shared__ int indices[2][256];
-    int id = tid;
-    float key = compact_router_key(logits + blockIdx.x * 512, bias, scores, id);
-    compact_merge<1>(key, id, lane, !(lane & 2));
-    compact_merge<2>(key, id, lane, !(lane & 4));
-    compact_merge<4>(key, id, lane, !(lane & 8));
-    compact_merge<8>(key, id, lane, !(lane & 16));
-    compact_merge<16>(key, id, lane, true);
+    __shared__ float scores[512];
+    __shared__ uint64_t keys[2][256];
+    // Sanitized scores are finite. Encode the signed float ordering
+    // with both zeros equal, then prefer the smaller id for ties.
+    const float score = compact_router_key(logits + blockIdx.x * 512, bias, scores, tid);
+    const uint32_t bits = score == 0.0f ? 0u : __float_as_uint(score);
+    const uint32_t rank = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+    uint64_t key = ((uint64_t)rank << 32) | (511 - tid);
+    compact_merge<1>(key, lane, !(lane & 2));
+    compact_merge<2>(key, lane, !(lane & 4));
+    compact_merge<4>(key, lane, !(lane & 8));
+    compact_merge<8>(key, lane, !(lane & 16));
+    compact_merge<16>(key, lane, true);
     int dst = 0;
     #pragma unroll
     for (int n = 256; n >= 32; n >>= 1) {
         if (tid < 2 * n && lane < 16) {
             const int at = (wave / 2) * 32 + ((wave & 1) ? 31 - lane : lane);
             keys[dst][at] = key;
-            indices[dst][at] = id;
         }
         __syncthreads();
         if (tid < n) {
             key = keys[dst][tid];
-            id = indices[dst][tid];
-            compact_merge<16>(key, id, lane, true);
+            compact_merge<16>(key, lane, true);
         }
         dst ^= 1;
     }
+    const int id = 511 - (int)(uint32_t)key;
     if (mapped_ids && tid < 10) mapped_ids[blockIdx.x * 10 + tid] = id;
     if (tid < 32) compact_router_write(id, scores[id], lane, scale, ids, weights);
 }
