@@ -8254,11 +8254,18 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         // FP32 FMAs. A partial sum per staging group changes that order.
         // Keep each pair in its own slot until all groups have run, then
         // use the ordinary combine kernel once per chunk.
-        auto run_group = [&](const ncx::ExpDesc* tab, bool first) {
+        auto run_group = [&](const ncx::ExpDesc* tab, bool first, int experts) {
             for (const auto& ch : chunks) {
                 const size_t pair = (size_t)ch.off * TOPK;
                 auto scratch = xs;
-                if (d_lm_y) scratch.y = d_lm_y + pair * LAT;
+                if (d_lm_y) {
+                    scratch.y = d_lm_y + pair * LAT;
+                    // Each expert has at most one tail. For the large
+                    // bucket, sum floor((count + 31) / 64) over experts
+                    // without reading any pair counts back from the GPU.
+                    scratch.bucket_cap[0] = scratch.bucket_cap[1] = experts;
+                    scratch.bucket_cap[2] = (ch.len * TOPK + 31 * experts) / 64;
+                }
                 ncx::launch_expert_prep(d_lm_latent + (size_t)ch.off * LAT, ch.len, scratch, st);
                 ncx::set_expert_rows(ch.len);
                 ncx::launch_expert_pairs(tab, d_lm_ids + pair, nullptr, ch.len * TOPK, TOPK, CLAMP, d_e8p, scratch, st);
@@ -8270,10 +8277,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 peer_drain_one();
             }
         };
-        run_group(d_tab_res, true);
-        pmark("super_res");
         const int g0 = pp_layer_g0[(size_t)l.moe_slot];
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
+        size_t off_cnt = 0;
+        for (int gi = g0; gi < g0 + gn; ++gi) off_cnt += pp_stg_groups[(size_t)gi].gs.size();
+        run_group(d_tab_res, true, NEXP - (int)off_cnt);
+        pmark("super_res");
         if (filter) {
             CK(cudaEventSynchronize(ev_ids));
             issued_limit = g0 + gn;
@@ -8283,10 +8292,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
 #if defined(STRATA_USE_HIP)
         else if (next_stg == 0) { issue_stg(); issue_stg(); }
 #endif
-        size_t off_cnt = 0;
         for (int gi = g0; gi < g0 + gn; ++gi) {
             const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
-            off_cnt += grp.gs.size();
             while (next_stg <= gi) issue_stg();
             const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
@@ -8311,7 +8318,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 d_tab_g = d_pp_r4_tabs + (size_t)gi * NEXP;
             }
 #endif
-            run_group(d_tab_g, false);
+            run_group(d_tab_g, false, (int)grp.gs.size());
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
@@ -8720,7 +8727,23 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
-    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+    auto scratch = xs;
+    if (prefill && T >= 32) {
+        // The host has the exact pair counts for this disjoint group.
+        // Match the tail split in k_group_pairs_bucket_hip.
+        int small = 0, medium = 0, large = 0;
+        for (int e : experts) {
+            const int count = (int)by_e[(size_t)e].size();
+            const int rem = count % 64;
+            small += rem > 0 && rem <= 16;
+            medium += rem > 16 && rem <= 32;
+            large += (count + 31) / 64;
+        }
+        scratch.bucket_cap[0] = small;
+        scratch.bucket_cap[1] = medium;
+        scratch.bucket_cap[2] = large;
+    }
+    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, scratch, st);
 }
 
 #if defined(STRATA_USE_HIP)
