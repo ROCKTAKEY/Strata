@@ -427,8 +427,11 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                 k_group_pairs_bucket_hip<parts><<<1, 512, 0, st>>>(
                     tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng, offsets);
                 k_bucket_blocks_hip<true><<<parts, 512, 0, st>>>(d_ids, d_pairs, np, offsets, gs.order);
+            } else if (prepack) {
+                k_group_pairs_bucket_hip<<<1, 512, 0, st>>>(
+                    tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
             } else {
-                k_group_pairs_bucket_hip<<<1, prepack ? 512 : 1024, 0, st>>>(
+                k_group_pairs_bucket_hip<1, false><<<1, 1024, 0, st>>>(
                     tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
             }
             auto grid = [&](int bucket, int bound) {
