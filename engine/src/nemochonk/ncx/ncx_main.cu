@@ -1296,7 +1296,7 @@ struct Engine {
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
     }
-    void alloc_row_scratch(size_t T);
+    void alloc_row_scratch(size_t T, bool shared_rows = false);
     int pp_begin(int n_tokens, int tmax, bool allow_super = false, bool ordered = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
@@ -3311,7 +3311,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     return true;
 }
 
-void Engine::alloc_row_scratch(size_t T) {
+void Engine::alloc_row_scratch(size_t T, bool shared_rows) {
     xs.compact_rdna3 = !pack.is_gguf && pack.profile == 0 && !peer && arch.cls == ncx::ArchClass::RDNA3;
     // Prefill replaces every row pointer after draining both streams.
     // Place independent arrays in the idle steady allocation first. Use
@@ -3329,7 +3329,10 @@ void Engine::alloc_row_scratch(size_t T) {
         } else dst = dalloc<Elem>(n);
     };
     row(d_emb_raw, T * emb_row_bytes);
-    row(d_streams, T * R * H);
+    // Ordered multi-chunk prefill already has full-sized streams,
+    // routing tables, latent inputs and pair results. The ordinary path
+    // for partial tails can use their first T rows after each round.
+    if (!shared_rows) row(d_streams, T * R * H);
     row(d_ids, T);
     row(d_emb, T * H);
     row(d_normed, T * H);
@@ -3363,13 +3366,12 @@ void Engine::alloc_row_scratch(size_t T) {
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
     if (dmode) {
         mix_ffn_base = arena_used;
-        // MoE shared_inter and dense_inter are mutually exclusive per layer.
-        const size_t base_ffn = arena_used;
-        d_shared_inter = dalloc<bf16>(T * IDIM);
-        const size_t shared_end = arena_used;
-        arena_used = base_ffn;
-        d_dense_inter = dalloc<bf16>(T * 12288);
-        arena_used = std::max(shared_end, arena_used);
+        // Only one FFN runs per layer. Keep its full allocation
+        // separate from the mixer: HIP GDP also uses it for its scan.
+        static_assert(IDIM <= 12288);
+        if (shared_rows) row(d_dense_inter, T * 12288);
+        else d_dense_inter = dalloc<bf16>(T * 12288);
+        d_shared_inter = d_dense_inter;
         // GDP and DSA mixers are mutually exclusive per layer.
         const size_t base_mix = arena_used;
         d_gdp_fused = dalloc<bf16>(T * GDP_FUSED);
@@ -3431,20 +3433,9 @@ void Engine::alloc_row_scratch(size_t T) {
         d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
         split_slots_cap = split_slots;
     }
-    d_router = dalloc<float>(T * NEXP);
-    d_topk_ids = dalloc<int32_t>(T * TOPK);
-    d_topk_wts = dalloc<float>(T * TOPK);
-    d_latent = dalloc<bf16>(T * LAT);
-    d_zroute = dalloc<bf16>(T * LAT);
-    d_znorm = dalloc<bf16>(T * LAT);
-    xs.zp = dalloc<float>(T * LAT);
-    xs.zh = dalloc<float>(T * LAT);
     if (alias_mix_exp) {
-        // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
-        // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
-        // pp.early can hold resident outputs across the mixer; inside pp_begin (pp.early == false) xs.y aliases too.
-        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
-        const size_t after_perm = arena_used;
+        // The mixer, FFN and expert temporaries run serially on st.
+        // Keep decode xs.y live across the mixer for early residents.
         arena_used = mix_ffn_base;
         size_t h_stride = IDIM;
 #if defined(STRATA_USE_HIP)
@@ -3457,23 +3448,24 @@ void Engine::alloc_row_scratch(size_t T) {
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
-        if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
-        const size_t exp_end = arena_used;
-        if (exp_end > mix_ffn_end) {
-            // Re-place the small permanent buffers above max(mix_ffn_end, exp_end) so they never overlap xs.*.
-            arena_used = std::max(mix_ffn_end, exp_end);
-            d_router = dalloc<float>(T * NEXP);
-            d_topk_ids = dalloc<int32_t>(T * TOPK);
-            d_topk_wts = dalloc<float>(T * TOPK);
-            d_latent = dalloc<bf16>(T * LAT);
-            d_zroute = dalloc<bf16>(T * LAT);
-            d_znorm = dalloc<bf16>(T * LAT);
-            xs.zp = dalloc<float>(T * LAT);
-            xs.zh = dalloc<float>(T * LAT);
-            if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
-        } else {
-            arena_used = after_perm;
-        }
+        if (pp_aliasing && !shared_rows) xs.y = dalloc<float>(T * TOPK * LAT);
+        arena_used = std::max(mix_ffn_end, arena_used);
+    }
+    // Allocate the permanent rows just once, above both workspaces.
+    // Ordered rounds can use any space left in the steady allocation.
+    if (!shared_rows) remaining = 0;
+    row(d_router, T * NEXP);
+    if (!shared_rows) {
+        d_topk_ids = dalloc<int32_t>(T * TOPK);
+        d_topk_wts = dalloc<float>(T * TOPK);
+        d_latent = dalloc<bf16>(T * LAT);
+    }
+    row(d_zroute, T * LAT);
+    row(d_znorm, T * LAT);
+    row(xs.zp, T * LAT);
+    row(xs.zh, T * LAT);
+    if (alias_mix_exp) {
+        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
     } else {
         xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = skip_xs_ha ? nullptr : (f16tc ? dalloc<float>(T * TOPK * IDIM) : xs.h);
@@ -3487,8 +3479,8 @@ void Engine::alloc_row_scratch(size_t T) {
         const auto* aq = reinterpret_cast<const uint8_t*>(xs.aq);
         decode_aq_stride = aq >= d_arena + mix_ffn_end ? aq_stride : 0;
     }
-    d_final_h = dalloc<bf16>(T * H);
-    d_pairs = dalloc<int>(T * TOPK);
+    row(d_final_h, T * H);
+    row(d_pairs, T * TOPK);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5645,17 +5637,21 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
     size_t row_need = 0;
     pp_saved.clear();
     row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });
-    pp_aliasing = true;
-    for (;;) {
+    auto size_rows = [&](bool shared_rows) {
+        pp_aliasing = true;
         dmode = 1; arena_used = 0;
-        alloc_row_scratch((size_t)T);
+        alloc_row_scratch((size_t)T, shared_rows);
         dmode = 0;
-        row_need = arena_used + 512;
+        pp_aliasing = false;
+        size_t i = 0;
+        row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
+        return arena_used + 512;
+    };
+    for (;;) {
+        row_need = size_rows(false);
         if ((double)(row_need + extra) <= frac * (double)hot_span || T <= tmax) break;
         T = std::max(tmax, (T * 3 / 4) & ~63);
     }
-    pp_aliasing = false;
-    { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
@@ -5717,6 +5713,10 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
     // leave the pool and single-chunk path exactly as they were.
     if (ordered && super_T < 2 * T) { allow_super = false; super_T = T; }
     const bool use_multi = (super_T > T);
+    // The round size above is unchanged. Once it is known, omit
+    // the duplicate chunk arrays from both sizing and carving.
+    const bool shared_rows = ordered && use_multi && !acfg.shortcut_overlap && !f16tc;
+    if (shared_rows) row_need = size_rows(true);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
     const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
 
@@ -5776,7 +5776,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
     arena_used = 0;
     dmode = 2;
     pp_aliasing = true;
-    alloc_row_scratch((size_t)T);
+    alloc_row_scratch((size_t)T, shared_rows);
     pp_aliasing = false;
     const int pf_half = std::max(1, tier.nscratch / 2);
     const int pf_sbase = tier.nslots - tier.nscratch;
@@ -5862,6 +5862,13 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
             else d_lm_zacc = dalloc<double>((size_t)super_T * LAT);
             d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
             d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
+            if (shared_rows) {
+                d_streams = d_lm_streams;
+                d_topk_ids = d_lm_ids;
+                d_topk_wts = d_lm_wts;
+                d_latent = d_lm_latent;
+                xs.y = d_lm_y;
+            }
         } else {
             d_lm_streams = d_streams;
             d_lm_latent = d_latent;
