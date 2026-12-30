@@ -9167,14 +9167,21 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
             // An existing upload already supplies the kernel. Give it a
             // temporary descriptor instead of evicting another hot expert.
             // The scratch slot can also receive its bytes on a ring wrap.
-            const bool cached = rotate && tier.nscratch >= TOPK && !uploads.regions.empty() &&
-                                uploads.copy[g] && source_home(g) == HOME_PINNED;
+            const bool can_stage = rotate && tier.nscratch >= TOPK && !uploads.regions.empty() &&
+                                   source_home(g) == HOME_PINNED;
+            const bool cached = can_stage && uploads.copy[g];
             // A reused upload can supply the new slot directly, so its
             // pinned home is free to back a cold, device-only resident.
             const bool promote = cached && tier.heat[g] >= 4.f;
             int s = -1;
             if (!cached || promote)
                 s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
+            // Keep a recently used resident through the first upload
+            // of a RAM-backed miss. A later hit can still promote it.
+            // The clock advances by TOPK per routed layer.
+            const bool recent = can_stage && !promote && s >= 0 && tier.slot_g[s] >= 0 &&
+                                tier.clock - tier.last[s] < 16 * TOPK * pack.moe_ids.size();
+            if (recent) s = -1;
             if (rotate && source_home(g) == HOME_PINNED && back_next(s, bytes_g, protect, start, promote ? g : -1))
                 saved = true;
             else if (promote)
@@ -9182,7 +9189,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
             if (s < 0) {
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (ss < tier.nslots) {
-                    if (cached) {
+                    if (cached || recent) {
                         fetch_decode_expert(g, ss, sf);
                         ++tier.clock;
                     } else fetch_expert(g, ss, sf);
@@ -9244,6 +9251,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
                 // Materialize before another miss can recycle the upload.
                 // Both actions run in order on the copy stream.
                 copy_saved_expert(g, s, sf);
+                // The incoming slab is now fully resident. Its second
+                // copy can be reused after the queued device transfer.
+                uploads.priority[g] = 0;
             } else if (T == 1 && !kcopy && !pp.early && !pp_on) fetch_decode_expert(g, s, sf);
             else fetch_expert(g, s, sf);
             tier.res[(size_t)g] = s;
