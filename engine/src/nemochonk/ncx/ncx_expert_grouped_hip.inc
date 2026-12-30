@@ -242,7 +242,7 @@ __device__ __forceinline__ ncx_ifrag ncx_load_mx_ifrag(const uint8_t* wb, int co
 #endif
 
 // Quantize each active pair once. Store the rows in the order consumed
-// by W1, using the W2 activation buffers until W1 finishes on this stream.
+// by W1, separate from the quantized activations it produces for W2.
 __global__ void k_pack_latent_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ order,
     const int* __restrict__ live, const __nv_bfloat16* __restrict__ z, int K10,
@@ -264,28 +264,50 @@ __global__ void k_pack_latent_hip(
     }
 }
 
+__device__ __forceinline__ void ncx_store_activation_hip(
+    float4 hv, float clamp_scale, bool fw, int slot, int ch, int lane, int8_t* aq, float* asc) {
+    float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale),
+                  act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+    if (fw) warp_fwht128(v, lane);
+    float sc;
+    uint32_t wh, wl;
+    sm86q::quant128<false>(v, sc, wh, wl);
+    *reinterpret_cast<uint32_t*>(aq + (size_t)slot * 4096 + ch * 128 + lane * 4) = wh;
+    if (lane == 0) asc[(size_t)slot * 32 + ch] = sc;
+}
+
 // ------------------------------------------------------------------------------------------------
 // 1. Native Wave32 INT8 WMMA Grouped Prefill W1: NT_M in {1, 2, 4} (16, 32, or 64 pairs per expert item)
 //    Grid: (4096 / 128, work_items), Block: 256 (8 warps x 16 weight rows).
 // ------------------------------------------------------------------------------------------------
-template <int NT_M, int Waves = 8>
+template <int NT_M, int Waves = 8, bool Fused = false>
 __global__ void __launch_bounds__(Waves * 32) k_expert_w1_i8w(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
     float* __restrict__ h, const int8_t* __restrict__ packed = nullptr,
-    const float* __restrict__ scales = nullptr) {
+    const float* __restrict__ scales = nullptr, float clamp_scale = 0.f,
+    int8_t* __restrict__ aq = nullptr, float* __restrict__ asc = nullptr) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768, GM = 16 * NT_M;
     const int it = blockIdx.y;
     if (it >= *ng) return;
-    alignas(16) __shared__ int8_t xs[GM * COLS];
-    __shared__ float xsc[GM * (COLS / 128)];
+    // Reuse the input tile for the W1 epilogue. The 64 x 256 tile
+    // fills all 64 KiB, so only the narrower shapes can afford padding.
+    constexpr int PITCH = Waves * 16 + (Waves == 8 ? 16 : 0);
+    union alignas(16) Storage {
+        struct { int8_t x[GM * COLS]; float sc[GM * (COLS / 128)]; } input;
+        float output[Fused ? GM * PITCH : 1];
+    };
+    static_assert(sizeof(Storage) <= 65536);
+    __shared__ Storage storage;
+    auto& xs = storage.input.x;
+    auto& xsc = storage.input.sc;
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
 
-    if (packed) {
+    if constexpr (Fused) {
         #pragma unroll
         for (int idx = threadIdx.x; idx < GM * 48; idx += Waves * 32) {
             const int q = idx / 48, k = (idx % 48) * 16;
@@ -394,6 +416,11 @@ __global__ void __launch_bounds__(Waves * 32) k_expert_w1_i8w(
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) sb_load2(DC_E8P, rr[i], e8p);
                     }
+                    // Limit the number of simultaneous live fragments on
+                    // RDNA3. These constrain scheduling, not the wavefronts.
+#if defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    if constexpr (Fused && NT_M == 4) __builtin_amdgcn_sched_barrier(0);
+#endif
                     const float wsc = (code == DC_S3) ? (0.5f * rr[0].eff) : rr[0].eff;
                     ncx_i8 itile[NT_M];
                     #pragma unroll
@@ -417,6 +444,9 @@ __global__ void __launch_bounds__(Waves * 32) k_expert_w1_i8w(
                         __builtin_amdgcn_s_setprio(0);
 #endif
                     }
+#if defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    if constexpr (Fused && NT_M == 4) __builtin_amdgcn_sched_barrier(0);
+#endif
                     const int ch = k64 >> 7;
                     #pragma unroll
                     for (int mi = 0; mi < NT_M; ++mi) {
@@ -437,47 +467,56 @@ __global__ void __launch_bounds__(Waves * 32) k_expert_w1_i8w(
 #endif
     }
 
-    #pragma unroll
-    for (int mi = 0; mi < NT_M; ++mi) {
+    if constexpr (Fused) {
+        // A wave produces 16 columns. Regroup them into 128-column
+        // rows so the FWHT and quantization use the original lane order.
+        // For the unpadded tile flip bit 4 of the column on odd rows.
+        constexpr int chunks = Waves / 8;
+        static_assert(Waves == 8 || Waves == 16);
+        __syncthreads();
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int m = mi * 16 + ncx_tok(i, hh);
-            if (m < cnt) {
-                const int row = packed ? s0 + m : order[s0 + m];
-                h[(size_t)row * ROWS + r0 + n] = facc[mi][i];
+        for (int mi = 0; mi < NT_M; ++mi) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int q = mi * 16 + ncx_tok(i, hh);
+                const int col = (warp * 16 + n) ^ (Waves == 16 ? (q & 1) * 16 : 0);
+                storage.output[q * PITCH + col] = facc[mi][i];
+            }
+        }
+        __syncthreads();
+        for (int j = warp; j < GM * chunks; j += Waves) {
+            const int q = j / chunks;
+            if (q >= cnt) break;
+            const int part = j % chunks;
+            const int col = (part * 128 + lane * 4) ^ (Waves == 16 ? (q & 1) * 16 : 0);
+            const float4 v = *reinterpret_cast<const float4*>(storage.output + q * PITCH + col);
+            ncx_store_activation_hip(v, clamp_scale, d.flags & 2, s0 + q, blockIdx.x * chunks + part, lane, aq, asc);
+        }
+    } else {
+        #pragma unroll
+        for (int mi = 0; mi < NT_M; ++mi) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = mi * 16 + ncx_tok(i, hh);
+                if (m < cnt) {
+                    const int row = order[s0 + m];
+                    h[(size_t)row * ROWS + r0 + n] = facc[mi][i];
+                }
             }
         }
     }
 #endif
 }
 
-// Fused activation + optional FWHT128 + symmetric int8 quantize for INT8 WMMA grouped W2:
-// reads float h[p][4096], writes int8 aq[p][4096] (stride 4096 or 8192 via aq_stride) + float asc[p][32].
-// Grid: (4096 / 1024 = 4, np), Block: 256 (8 warps x 128 elements). Zero shared memory.
+// Non-packed paths keep activations in the original pair order.
 __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-    const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc,
-    const int* __restrict__ live = nullptr) {
-    // A layer-major batch visits the same token ids once per table.
-    // W1 has only populated rows for experts in the current table.
-    const int count = live ? *live : (int)gridDim.y;
-    for (int row = blockIdx.y; row < count; row += gridDim.y) {
-        // Keep packed rows in expert order through both projections.
-        // Only the flag lookup and final output need the pair number.
-        const int p = pl ? pl[row] : row;
-        const int slot = live ? row : p;
-        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        const int ch = blockIdx.x * 8 + warp;  // 0..31
-        const bool fw = (tab[ids[p]].flags & 2) != 0;
-        const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)slot * 4096 + ch * 128 + lane * 4);
-        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
-        if (fw) warp_fwht128(v, lane);
-        float sc;
-        uint32_t wh, wl;
-        sm86q::quant128<false>(v, sc, wh, wl);
-        *reinterpret_cast<uint32_t*>(aq + (size_t)slot * 4096 + ch * 128 + lane * 4) = wh;
-        if (lane == 0) asc[(size_t)slot * 32 + ch] = sc;
-    }
+    const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int ch = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + ch * 128 + lane * 4);
+    ncx_store_activation_hip(hv, clamp_scale, tab[ids[p]].flags & 2, p, ch, lane, aq, asc);
 }
 
 // ------------------------------------------------------------------------------------------------

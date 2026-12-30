@@ -405,29 +405,35 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             const int g0 = std::min(512, np);
             const int g1 = std::min(512, np / 17 + 1);
             const int g2 = np / 33 + 1;
-            if (prepack)
-                k_pack_latent_hip<<<std::min(np, 4096), 192, 0, st>>>(
-                    tab, d_ids, gs.order, gs.ng + 3, sc.z, K10, sc.aq, sc.as);
-            k_expert_w1_i8w<1><<<dim3(4096 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.z, e8p, K10, sc.h, prepack ? sc.aq : nullptr, sc.as);
-            if (np > 16) k_expert_w1_i8w<2><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.z, e8p, K10, sc.h, prepack ? sc.aq : nullptr, sc.as);
-            if (np > 32) {
-                // A 64-row tile already takes 48 KiB for activations. Reuse
-                // it for twice as many output channels on compact RDNA3.
-                if (prepack)
-                    k_expert_w1_i8w<4, 16><<<dim3(4096 / 256, g2), 512, 0, st>>>
-                        (tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h, sc.aq, sc.as);
-                else
-                    k_expert_w1_i8w<4><<<dim3(4096 / 128, g2), 256, 0, st>>>
-                        (tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h, nullptr, sc.as);
-            }
-            if (g_probe) g_probe("x_w1");
             if (prepack) {
-                // The fourth word of HIP's 16-byte count buffer holds the
-                // active length. Keep it on device to avoid a host fence.
-                k_expert_act_q8_hip<<<dim3(4, std::min(np, 1024)), 256, 0, st>>>(
-                    tab, d_ids, gs.order, sc.h, clamp_scale, sc.aq, sc.as, gs.ng + 3);
+                // Keep the packed input live for all W1 blocks. Their
+                // outputs go straight to the two W2 input buffers.
+                auto* packed = reinterpret_cast<int8_t*>(sc.h);
+                float* scales = sc.h + (size_t)np * (768 / sizeof(float));
+                k_pack_latent_hip<<<std::min(np, 4096), 192, 0, st>>>(
+                    tab, d_ids, gs.order, gs.ng + 3, sc.z, K10, packed, scales);
+                k_expert_w1_i8w<1, 8, true><<<dim3(32, g0), 256, 0, st>>>(
+                    tab, gs.order, b_e, b_s, b_c, gs.ng, sc.z, e8p, K10, nullptr, packed, scales, clamp_scale, sc.aq, sc.as);
+                if (np > 16)
+                    k_expert_w1_i8w<2, 8, true><<<dim3(32, g1), 256, 0, st>>>(
+                        tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1,
+                        sc.z, e8p, K10, nullptr, packed, scales, clamp_scale, sc.aq, sc.as);
+                if (np > 32)
+                    k_expert_w1_i8w<4, 16, true><<<dim3(16, g2), 512, 0, st>>>(
+                        tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2,
+                        sc.z, e8p, K10, nullptr, packed, scales, clamp_scale, sc.aq, sc.as);
+                if (g_probe) g_probe("x_w1");
             } else {
-                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+                k_expert_w1_i8w<1><<<dim3(32, g0), 256, 0, st>>>(
+                    tab, gs.order, b_e, b_s, b_c, gs.ng, sc.z, e8p, K10, sc.h);
+                if (np > 16)
+                    k_expert_w1_i8w<2><<<dim3(32, g1), 256, 0, st>>>(
+                        tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.z, e8p, K10, sc.h);
+                if (np > 32)
+                    k_expert_w1_i8w<4><<<dim3(32, g2), 256, 0, st>>>(
+                        tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h);
+                if (g_probe) g_probe("x_w1");
+                k_expert_act_q8_hip<<<dim3(4, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
             }
             k_expert_w2_i8w<1><<<dim3(768 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.aq, sc.as, e8p, sc.y, prepack);
             if (np > 16) k_expert_w2_i8w<2><<<dim3(768 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.aq, sc.as, e8p, sc.y, prepack);
