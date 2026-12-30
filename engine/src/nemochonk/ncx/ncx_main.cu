@@ -8735,7 +8735,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
         }
         for (int ss : pp.tmp_scratch) {  // scratch-served misses are not kept
             const int g = tier.slot_g[(size_t)ss];
-            if (g >= 0) tier.res[(size_t)g] = -1;
+            if (g >= 0) {
+                if (uploads.active) uploads.aliased[g] = 0;
+                tier.res[(size_t)g] = -1;
+            }
             tier.slot_g[(size_t)ss] = -1;
         }
         pp.tmp_scratch.clear();
@@ -9101,14 +9104,22 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
             const int e = missing[mi];
             const int g = base_g + e;
             const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
-            const int s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
+            // An existing upload already supplies the kernel. Give it a
+            // temporary descriptor instead of evicting another hot expert.
+            // The scratch slot can also receive its bytes on a ring wrap.
+            const bool cached = rotate && tier.nscratch >= TOPK && !uploads.regions.empty() &&
+                                uploads.copy[g] && source_home(g) == HOME_PINNED;
+            const int s = cached ? -1 : pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
             if (rotate && source_home(g) == HOME_PINNED && back_next(s, bytes_g, protect, start)) {
                 saved = true;
             }
             if (s < 0) {
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (ss < tier.nslots) {
-                    fetch_expert(g, ss, sf);
+                    if (cached) {
+                        fetch_decode_expert(g, ss, sf);
+                        ++tier.clock;
+                    } else fetch_expert(g, ss, sf);
                     tier.res[(size_t)g] = ss;
                     tier.slot_g[(size_t)ss] = g;
                     pp.tmp_scratch.push_back(ss);
