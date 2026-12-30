@@ -814,6 +814,31 @@ __global__ void k_expert_combine_hip_3x(const float* __restrict__ y, const float
     }
     out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
 }
+
+// One block covers a slice of a row so a single token can use multiple
+// CUs. Keep the ten FP32 fused additions in the original routing order.
+// Zero-weight entries may have no corresponding expert output.
+template<int Width>
+__global__ void k_compact_combine(const float* __restrict__ y, const float* __restrict__ wts,
+                                  __nv_bfloat16* __restrict__ out) {
+    constexpr int tiles = 768 / Width;
+    const int t = blockIdx.x / tiles;
+    const int col = blockIdx.x % tiles * Width + threadIdx.x;
+    const size_t first = (size_t)t * 10;
+    float values[10], weights[10];
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        weights[k] = wts[first + k];
+        if (weights[k] != 0.f) values[k] = y[(first + k) * 768 + col];
+    }
+    // Weight first matches the operand order emitted for the generic HIP
+    // kernel on gfx1101, including the payload for two NaN inputs.
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k)
+        if (weights[k] != 0.f) acc = fmaf(weights[k], values[k], acc);
+    out[(size_t)t * 768 + col] = __float2bfloat16_rn(acc);
+}
 #endif
 
 __global__ void k_expert_combine_f64(const float* __restrict__ y, const float* __restrict__ wts, int K10,
@@ -1166,14 +1191,21 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     }
     if (g_probe) g_probe("x_w2");
 }
-void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
+void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st,
+                           bool compact_rdna3) {
 #if !defined(STRATA_USE_HIP)
+    (void)compact_rdna3;
     // P15: FP64 summation on prefill (T > 8) makes forward() and prefill_super() bit-identical regardless of VRAM pool order;
     // decode/verify (T <= 8) keeps exact FP32 summation.
     if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
 #else
-    k_expert_combine_hip_3x<<<dim3(3, T), 256, 0, st>>>(y, wts, K10, z_out);
+    if (compact_rdna3 && K10 == 10) {
+        constexpr int width = 128;
+        k_compact_combine<width><<<T * (768 / width), width, 0, st>>>(y, wts, z_out);
+    } else {
+        k_expert_combine_hip_3x<<<dim3(3, T), 256, 0, st>>>(y, wts, K10, z_out);
+    }
 #endif
     if (g_probe) g_probe("x_combine");
 }
@@ -1208,7 +1240,7 @@ void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_
     g_cur_T = T;
     launch_expert_prep(z, T, sc, st);
     launch_expert_pairs(tab, d_ids, nullptr, T * K10, K10, clamp_scale, e8p, sc, st);
-    launch_expert_combine(sc.y, d_wts, T, K10, z_out, st);
+    launch_expert_combine(sc.y, d_wts, T, K10, z_out, st, sc.compact_rdna3);
 }
 
 // ------------------------------------------------------------------------------------------------
