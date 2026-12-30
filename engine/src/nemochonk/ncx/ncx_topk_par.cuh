@@ -94,19 +94,35 @@ __global__ void __launch_bounds__(256) k_tkp_scan(uint32_t* __restrict__ scratch
     if (tid < chunks) { row[2056 + tid] = s_gt[tid]; row[2056 + TKP_MAX_CHUNKS + tid] = s_eq[tid]; }
 }
 
+template<int CompactChunk>
 __global__ void __launch_bounds__(256) k_tkp_emit(
     const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk,
     const uint32_t* __restrict__ scratch) {
-    constexpr int EPT = TKP_CHUNK / 256;
+    constexpr int tile = CompactChunk ? CompactChunk : TKP_CHUNK;
+    constexpr int EPT = tile / 256;
     const int c = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int kv_len = pos_start + t + 1;
     const float* s_row = scores + (size_t)t * stride;
     const uint32_t* row = scratch + (size_t)t * TKP_ROW_WORDS;
     int32_t* dst = topk_out + (size_t)t * topk;
     const uint32_t thresh = row[2048], need = row[2049];
-    const uint32_t out0 = row[2056 + c], ties0 = row[2056 + TKP_MAX_CHUNKS + c];
+    uint32_t out0, ties0;
+    if constexpr (CompactChunk) {
+        // Every wave scans the same short list of preceding chunks.
+        // All wave lanes take part, including lanes beyond the last chunk.
+        unsigned larger = 0, tied = 0;
+        for (int i = lane; i < c; i += 32) {
+            larger += row[2056 + i];
+            tied += row[2056 + TKP_MAX_CHUNKS + i];
+        }
+        ties0 = __shfl_sync(0xffffffffu, warp_inc_scan(tied, lane), 31);
+        out0 = __shfl_sync(0xffffffffu, warp_inc_scan(larger, lane), 31) + min(ties0, need);
+    } else {
+        out0 = row[2056 + c];
+        ties0 = row[2056 + TKP_MAX_CHUNKS + c];
+    }
     __shared__ uint32_t s_w[8], s_o[8];
-    const int j0 = c * TKP_CHUNK + tid * EPT;
+    const int j0 = c * tile + tid * EPT;
     uint32_t sel = 0u, eq = 0u;
     for (int m = 0; m < EPT; ++m) {
         if (j0 + m >= kv_len) break;
@@ -129,6 +145,85 @@ __global__ void __launch_bounds__(256) k_tkp_emit(
     for (int w = 0; w < 8; ++w) if (w < warp) o += s_o[w];
     for (; sel && o < (uint32_t)topk; sel &= sel - 1u, ++o) dst[o] = j0 + (__ffs((int)sel) - 1);
 }
+
+#if defined(STRATA_USE_HIP)
+// Compact RDNA3, topk = 2048. A row uses four 256-bin histograms
+// [0, 1024), three intermediate (prefix, rank) pairs [1024, 1030),
+// then the standard threshold, rank and per-chunk counts at 2048+.
+// One chunk fits in each half of a packed pair of 16-bit counts.
+// One 8-bit radix pass per launch. Each workgroup resolves the previous
+// histogram locally before scoring its own chunk. Histograms and prefixes
+// occupy separate ranges per pass so that workgroups need no grid barrier.
+template<int Pass, int Copies, int Tile>
+__global__ void __launch_bounds__(256) k_compact_chunk(
+    const float* __restrict__ scores, int stride, int start, uint32_t* __restrict__ scratch) {
+    const int chunk = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    const int lane = tid & 31;
+    const float* src = scores + (size_t)t * stride;
+    uint32_t* row = scratch + (size_t)t * TKP_ROW_WORDS;
+    __shared__ unsigned waves[8], threshold, remain;
+    if constexpr (Pass > 0) {
+        const unsigned prev = Pass == 1 ? 0u : row[1024 + 2 * (Pass - 2)];
+        const unsigned need = Pass == 1 ? 2048u : row[1025 + 2 * (Pass - 2)];
+        const unsigned bin = 255u - tid;
+        const unsigned count = row[(Pass - 1) * 256 + bin];
+        const unsigned inc = warp_inc_scan(count, lane);
+        if (lane == 31) waves[tid >> 5] = inc;
+        __syncthreads();
+        unsigned before = inc - count;
+        #pragma unroll
+        for (int w = 0; w < 7; ++w) if (w < tid / 32) before += waves[w];
+        if (before < need && need <= before + count) {
+            threshold = prev | (bin << (32 - 8 * Pass));
+            remain = need - before;
+        }
+        __syncthreads();
+        if (tid == 0 && chunk == 0) {
+            constexpr int target = Pass == 4 ? 2048 : 1024 + 2 * (Pass - 1);
+            row[target] = threshold;
+            row[target + 1] = remain;
+        }
+    }
+    const unsigned prefix = Pass == 0 ? 0u : threshold;
+    const int end = min((chunk + 1) * Tile, start + t + 1);
+    if constexpr (Pass < 4) {
+        constexpr unsigned mask = Pass == 0 ? 0u : ~0u << (32 - Pass * 8);
+        __shared__ unsigned hist[256 * Copies];
+        #pragma unroll
+        for (int b = tid; b < 256 * Copies; b += 256) hist[b] = 0u;
+        __syncthreads();
+        #pragma unroll 4
+        for (int j = chunk * Tile + tid; j < end; j += 256) {
+            const unsigned k = ord_u32(__ldg(src + j));
+            if ((k & mask) == prefix) {
+                const unsigned bin = (k >> (24 - Pass * 8)) & 255u;
+                atomicAdd(&hist[bin * Copies + (tid & (Copies - 1))], 1u);
+            }
+        }
+        __syncthreads();
+        unsigned total = 0;
+        #pragma unroll
+        for (int i = 0; i < Copies; ++i) total += hist[tid * Copies + i];
+        if (total) atomicAdd(&row[Pass * 256 + tid], total);
+    } else {
+        unsigned both = 0;
+        #pragma unroll 4
+        for (int j = chunk * Tile + tid; j < end; j += 256) {
+            const unsigned k = ord_u32(__ldg(src + j));
+            both += k > prefix ? 65536u : (unsigned)(k == prefix);
+        }
+        const unsigned inc = warp_inc_scan(both, lane);
+        if (lane == 31) waves[tid >> 5] = inc;
+        __syncthreads();
+        if (!tid) {
+            unsigned count = 0;
+            for (int i = 0; i < 8; ++i) count += waves[i];
+            row[2056 + chunk] = count >> 16;
+            row[2056 + TKP_MAX_CHUNKS + chunk] = count & 65535u;
+        }
+    }
+}
+#endif
 
 static bool launch_topk_par(
     const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
@@ -164,6 +259,21 @@ static bool launch_topk_par(
         !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
     const dim3 grid(chunks, T);
     cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
+#if defined(STRATA_USE_HIP)
+    if (hipgemm::g_compact_i8 && topk == 2048 && stride == pos_start + T &&
+        stride > 65536 && stride <= 131072) {
+        constexpr int tile = 1024;
+        static_assert(tile * TKP_MAX_CHUNKS >= 131072, "scratch must cover every tile");
+        const dim3 tiles((stride + tile - 1) / tile, T);
+        k_compact_chunk<0, 8, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+        k_compact_chunk<1, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+        k_compact_chunk<2, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+        k_compact_chunk<3, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+        k_compact_chunk<4, 1, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+        k_tkp_emit<tile><<<tiles, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
+        return true;
+    }
+#endif
     k_tkp_hist<0><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
     k_tkp_find<0><<<T, 256, 0, st>>>(scratch, topk);
     k_tkp_hist<1><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
@@ -172,7 +282,7 @@ static bool launch_topk_par(
     k_tkp_find<2><<<T, 256, 0, st>>>(scratch, topk);
     k_tkp_count<<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
     k_tkp_scan<<<T, 256, 0, st>>>(scratch, chunks);
-    k_tkp_emit<<<grid, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
+    k_tkp_emit<0><<<grid, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
     return true;
 }
 
