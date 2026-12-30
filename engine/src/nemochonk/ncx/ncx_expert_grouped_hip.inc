@@ -27,15 +27,18 @@ __global__ void k_group_pairs_bucket_hip(
     const int tid = threadIdx.x;
     for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     __syncthreads();
+    #pragma unroll 2
     for (int i = tid; i < np; i += blockDim.x) {
         const int e = ids[pl ? pl[i] : i];
-        if (tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+        if (blockDim.x == 512 || tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
     }
     __syncthreads();
     if (blockDim.x == 512) {
         // Exclusive offsets of pairs, 16-, 32- and 64-token work items.
         __shared__ int4 totals[16];
-        const int c = cnt[tid], rem = c % 64;
+        // Check membership once per expert instead of twice per pair.
+        // A negative start suppresses every pair of an absent expert.
+        const int c = tab[tid].base ? cnt[tid] : 0, rem = c % 64;
         const int n0 = (rem > 0 && rem <= 16), n1 = (rem > 16 && rem <= 32);
         const int n2 = (c + 31) / 64;
         const int lane = tid & 31, wave = tid >> 5;
@@ -62,7 +65,7 @@ __global__ void k_group_pairs_bucket_hip(
             v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
         }
         const int begin = v.x - c;
-        start[tid] = begin;
+        start[tid] = c ? begin : -1;
         for (int i = 0; i < n2; ++i) {
             const int idx = 2 * stride + v.w - n2 + i;
             wl_e[idx] = tid; wl_s[idx] = begin + i * 64; wl_c[idx] = min(64, c - i * 64);
@@ -100,10 +103,12 @@ __global__ void k_group_pairs_bucket_hip(
         ng3[3] = s;  // live pairs in order[] for this resident or staged table
     }
     __syncthreads();
+    #pragma unroll 2
     for (int i = tid; i < np; i += blockDim.x) {
         const int p = pl ? pl[i] : i;
         const int e = ids[p];
-        if (tab[e].base != nullptr) order[start[e] + atomicAdd(&fill[e], 1)] = p;
+        if (blockDim.x == 512 ? start[e] >= 0 : tab[e].base != nullptr)
+            order[start[e] + atomicAdd(&fill[e], 1)] = p;
     }
 }
 
