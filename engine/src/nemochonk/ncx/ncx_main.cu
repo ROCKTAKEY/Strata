@@ -1171,6 +1171,16 @@ struct Engine {
     }
     std::vector<PPStgGroup> pp_stg_groups;
     std::vector<int> pp_layer_g0, pp_layer_gn;
+    // Both snapshot paths write all four arrays for every GDP layer.
+    // On Compact RDNA3 skip clearing fresh pages before the transfer.
+    // A cancelled round never publishes its partially filled snapshots.
+    struct GdpSnapshot {
+        size_t bytes;
+        std::unique_ptr<uint8_t[]> data;
+        GdpSnapshot(size_t n, bool compact)
+            : bytes(n), data(compact ? new uint8_t[n] : new uint8_t[n]()) {}
+    };
+
     struct SuperChunk {
         int off = 0;
         int len = 0;
@@ -1302,7 +1312,7 @@ struct Engine {
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
     bool prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
-                              std::vector<std::vector<uint8_t>>* ckpt_blobs = nullptr,
+                              std::vector<GdpSnapshot>* ckpt_blobs = nullptr,
                               const std::function<bool(int, int)>& layer_cb = nullptr);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
@@ -6223,7 +6233,7 @@ __global__ void k_active_experts(const int32_t* ids, int count, int32_t* mask) {
 }
 
 bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
-                                  std::vector<std::vector<uint8_t>>* ckpt_blobs,
+                                  std::vector<GdpSnapshot>* ckpt_blobs,
                                   const std::function<bool(int, int)>& layer_cb) {
     if (chunks.empty()) return true;
     const int S = (int)chunks.size();
@@ -6244,8 +6254,10 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         for (int c = 0; c < S; ++c) if (chunks[(size_t)c].save_ckpt) ckpt_slot[(size_t)c] = n_ck++;
         int n_gdp = 0;
         for (const auto& l : L) if (l.mixer == 1) ++n_gdp;
-        ckpt_blobs->resize((size_t)n_ck);
-        for (int ci = 0; ci < n_ck; ++ci) (*ckpt_blobs)[(size_t)ci].resize((size_t)n_gdp * gdp_lb);
+        ckpt_blobs->clear();
+        ckpt_blobs->reserve((size_t)n_ck);
+        for (int ci = 0; ci < n_ck; ++ci)
+            ckpt_blobs->emplace_back((size_t)n_gdp * gdp_lb, xs.compact_rdna3);
     }
 
     // Step 0: embed all S chunks into d_lm_streams (synchronize before reusing pinned h_emb_raw on c > 0)
@@ -6301,7 +6313,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (!ckpt_blobs || l.mixer != 1) return;
         const int ci = ckpt_slot[(size_t)c];
         if (ci < 0) return;
-        uint8_t* b = (*ckpt_blobs)[(size_t)ci].data() + (size_t)gdp_idx * gdp_lb;
+        uint8_t* b = (*ckpt_blobs)[(size_t)ci].data.get() + (size_t)gdp_idx * gdp_lb;
         CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, st));
