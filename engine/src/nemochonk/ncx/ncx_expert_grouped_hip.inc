@@ -41,7 +41,7 @@ __global__ void k_bucket_blocks_hip(const int* __restrict__ ids, const int* __re
 // Bucketed work-item builder for HIP INT8 WMMA grouped prefill:
 // routes small experts (<=16 pairs) -> bucket 0 (NT_M=1), medium (17..32) -> bucket 1 (NT_M=2),
 // and large (>32, split in chunks of 64 with tail routed to its tightest bucket) -> bucket 2 (NT_M=4).
-template<int Parts = 1>
+template<int Parts = 1, bool Compact = true>
 __global__ void k_group_pairs_bucket_hip(
     const ExpDesc* __restrict__ tab,
     const int* __restrict__ ids, const int* __restrict__ pl, int np,
@@ -56,11 +56,11 @@ __global__ void k_group_pairs_bucket_hip(
         #pragma unroll 2
         for (int i = tid; i < np; i += blockDim.x) {
             const int e = ids[pl ? pl[i] : i];
-            if (blockDim.x == 512 || tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+            if (Compact || tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
         }
         __syncthreads();
     }
-    if (blockDim.x == 512) {
+    if constexpr (Compact) {
         // Exclusive offsets of pairs, 16-, 32- and 64-token work items.
         __shared__ int4 totals[16];
         // Check membership once per expert instead of twice per pair.
@@ -148,7 +148,7 @@ __global__ void k_group_pairs_bucket_hip(
     for (int i = tid; i < np; i += blockDim.x) {
         const int p = pl ? pl[i] : i;
         const int e = ids[p];
-        if (blockDim.x == 512 ? start[e] >= 0 : tab[e].base != nullptr)
+        if (Compact ? start[e] >= 0 : tab[e].base != nullptr)
             order[start[e] + atomicAdd(&fill[e], 1)] = p;
     }
 }
