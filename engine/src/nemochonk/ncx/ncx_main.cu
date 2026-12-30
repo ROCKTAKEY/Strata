@@ -2241,6 +2241,15 @@ struct Engine {
     bool pf_pending = false;
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
+    void normalize_latent(const Layer& l, int rows) {
+#if defined(STRATA_USE_HIP)
+        if (xs.compact_rdna3 && LAT == 768) {
+            nc_compact_latent_norm(d_zroute, l.latent_norm, d_znorm, rows, EPS, st);
+            return;
+        }
+#endif
+        nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, rows, LAT, EPS, st);
+    }
     // Return true only when this launch also publishes all selected ids
     // to the host. Other paths retain their normal device-to-host copy.
     bool route_compact(const float* bias, int32_t* ids, float* weights, int rows, bool publish = false) {
@@ -6524,7 +6533,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                                            Tc, TOPK, d_zroute, st, xs.compact_rdna3);
             else
                 ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
-            nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
+            normalize_latent(l, Tc);
             if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, Tc, d_routed_out);
             else nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -8185,7 +8194,7 @@ void Engine::forward(const int* ids, int T) {
     auto moe_tail = [&](Layer& l, bool fr_) {
         if (fr_ && l.up) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
         else if (!(dbgp & 16)) {
-            nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+            normalize_latent(l, T);
             if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
             else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
@@ -8470,14 +8479,14 @@ void Engine::forward(const int* ids, int T) {
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
                 pmark("moe_experts");
-                nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                normalize_latent(l, T);
                 if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
                 else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 pmark("moe_norm_up");
             }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
-                nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                normalize_latent(l, T);
                 if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
                 else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 if (sub_cb && peer_pool) {

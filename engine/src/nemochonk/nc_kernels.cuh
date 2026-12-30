@@ -272,6 +272,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       bool use_tc = false);
 
 #if defined(STRATA_USE_HIP)
+void nc_compact_latent_norm(const __nv_bfloat16* in, const __nv_bfloat16* w, __nv_bfloat16* out,
+                            int rows, float eps, cudaStream_t stream);
 void nc_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
                         int N, int D, int K, cudaStream_t st);
 void nc_compact_router_topk(const float* logits, const float* bias, int32_t* ids, float* weights,

@@ -517,6 +517,43 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// A Compact latent row has three values per lane. Retain them across
+// the same two reductions as k_rmsnorm_tmpl. Keep the divisor a kernel
+// argument because folding the reciprocal changes BF16 rounding on HIP.
+__global__ void k_compact_latent_norm(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ w,
+                                      __nv_bfloat16* __restrict__ out, int H, float eps) {
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    __shared__ float waves[8];
+    float sumsq = 0.f;
+    float vals[3], scales[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int h = tid + i * 256;
+        vals[i] = nc_bf16_to_f32_dev(in[row * 768 + h]);
+        scales[i] = nc_bf16_to_f32_dev(w[h]);
+        sumsq = fmaf(vals[i], vals[i], sumsq);
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    if ((tid & 31) == 0) waves[tid >> 5] = sumsq;
+    __syncthreads();
+    float tot = tid < 8 ? waves[tid] : 0.0f;
+    if (tid < 32) tot = warp_reduce_sum(tot);
+    if (tid == 0) waves[0] = rsqrtf(tot / (float)H + eps);
+    __syncthreads();
+    const float inv = waves[0];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i)
+        out[row * 768 + tid + i * 256] = nc_f32_to_bf16_dev(vals[i] * inv * scales[i]);
+}
+
+void nc_compact_latent_norm(const __nv_bfloat16* in, const __nv_bfloat16* w, __nv_bfloat16* out,
+                            int rows, float eps, cudaStream_t stream) {
+    k_compact_latent_norm<<<rows, 256, 0, stream>>>(in, w, out, 768, eps);
+}
+#endif
+
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
     ncpdl::launch(k_rmsnorm_tmpl<__nv_bfloat16>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0);
