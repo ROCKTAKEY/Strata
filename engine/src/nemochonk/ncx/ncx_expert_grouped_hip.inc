@@ -14,31 +14,65 @@
 
 static int g_grouped_i8 = 0;
 
+// A column holds the per-block counts for one expert. The prefix
+// pass replaces counts with disjoint starting positions in order[].
+template<bool Scatter>
+__global__ void k_bucket_blocks_hip(const int* __restrict__ ids, const int* __restrict__ pl,
+                                    int np, int* __restrict__ counts, int* __restrict__ order) {
+    __shared__ int bins[512];
+    const int tid = threadIdx.x;
+    int* row = counts + 512 * blockIdx.x;
+    bins[tid] = Scatter ? row[tid] : 0;
+    __syncthreads();
+    for (int i = 512 * blockIdx.x + tid; i < np; i += 512 * gridDim.x) {
+        const int p = pl ? pl[i] : i;
+        const int e = ids[p];
+        if constexpr (Scatter) {
+            const int idx = atomicAdd(&bins[e], 1);
+            if (idx >= 0) order[idx] = p;
+        } else atomicAdd(&bins[e], 1);
+    }
+    if constexpr (!Scatter) {
+        __syncthreads();
+        row[tid] = bins[tid];
+    }
+}
+
 // Bucketed work-item builder for HIP INT8 WMMA grouped prefill:
 // routes small experts (<=16 pairs) -> bucket 0 (NT_M=1), medium (17..32) -> bucket 1 (NT_M=2),
 // and large (>32, split in chunks of 64 with tail routed to its tightest bucket) -> bucket 2 (NT_M=4).
+template<int Parts = 1>
 __global__ void k_group_pairs_bucket_hip(
     const ExpDesc* __restrict__ tab,
     const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ order,
     int* __restrict__ wl_e, int* __restrict__ wl_s, int* __restrict__ wl_c,
-    int stride, int* __restrict__ ng3) {
+    int stride, int* __restrict__ ng3, int* __restrict__ offsets = nullptr) {
     __shared__ int cnt[512], start[512], fill[512];
     const int tid = threadIdx.x;
-    for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
-    __syncthreads();
-    #pragma unroll 2
-    for (int i = tid; i < np; i += blockDim.x) {
-        const int e = ids[pl ? pl[i] : i];
-        if (blockDim.x == 512 || tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+    if constexpr (Parts == 1) {
+        for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
+        __syncthreads();
+        #pragma unroll 2
+        for (int i = tid; i < np; i += blockDim.x) {
+            const int e = ids[pl ? pl[i] : i];
+            if (blockDim.x == 512 || tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     if (blockDim.x == 512) {
         // Exclusive offsets of pairs, 16-, 32- and 64-token work items.
         __shared__ int4 totals[16];
         // Check membership once per expert instead of twice per pair.
-        // A negative start suppresses every pair of an absent expert.
-        const int c = tab[tid].base ? cnt[tid] : 0, rem = c % 64;
+        int local[Parts], count = 0;
+        if constexpr (Parts > 1) {
+            #pragma unroll
+            for (int i = 0; i < Parts; ++i) {
+                local[i] = count;
+                count += offsets[i * 512 + tid];
+            }
+        } else count = cnt[tid];
+        const int c = tab[tid].base ? count : 0, rem = c % 64;
         const int n0 = (rem > 0 && rem <= 16), n1 = (rem > 16 && rem <= 32);
         const int n2 = (c + 31) / 64;
         const int lane = tid & 31, wave = tid >> 5;
@@ -65,7 +99,13 @@ __global__ void k_group_pairs_bucket_hip(
             v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
         }
         const int begin = v.x - c;
-        start[tid] = c ? begin : -1;
+        if constexpr (Parts > 1) {
+            // A scatter block adds at most np - 1 before its final
+            // inactive pair, so even its last index remains negative.
+            #pragma unroll
+            for (int i = 0; i < Parts; ++i)
+                offsets[i * 512 + tid] = c ? begin + local[i] : -np;
+        } else start[tid] = c ? begin : -1;
         for (int i = 0; i < n2; ++i) {
             const int idx = 2 * stride + v.w - n2 + i;
             wl_e[idx] = tid; wl_s[idx] = begin + i * 64; wl_c[idx] = min(64, c - i * 64);
@@ -102,6 +142,7 @@ __global__ void k_group_pairs_bucket_hip(
         ng3[2] = n2;
         ng3[3] = s;  // live pairs in order[] for this resident or staged table
     }
+    if constexpr (Parts > 1) return;
     __syncthreads();
     #pragma unroll 2
     for (int i = tid; i < np; i += blockDim.x) {
