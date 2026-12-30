@@ -4377,6 +4377,17 @@ void Engine::setup_experts() {
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         const bool cpu_explicit = (cpu_threads >= 0) || (cpu_env != nullptr);
+        // With both CPU miss limits explicitly zero the pool would be
+        // discarded after calibration. Avoid the link probe, allocations
+        // and worker startup in this GPU-only configuration.
+        if (xs.compact_rdna3 && !cpu_explicit && !std::getenv("NCX_CPU_CALIB")) {
+            const char* pinned = std::getenv("NCX_CPU_MAX_PINNED");
+            const char* pageable = std::getenv("NCX_CPU_MAX_PAGEABLE");
+            if (pinned && pageable && !std::strcmp(pinned, "0") && !std::strcmp(pageable, "0")) {
+                thr = 0;
+                cpu_max_pinned = cpu_max_pageable = 0;
+            }
+        }
         const int probe_thr = cpu_env ? std::atoi(cpu_env) : thr;
 #if defined(STRATA_USE_HIP)
         // AMD / HIP: probe pinned H2D bandwidth with ASPM wake-up retries (PR #10436) so Gen1 idle sleep never misclassifies fast links.
