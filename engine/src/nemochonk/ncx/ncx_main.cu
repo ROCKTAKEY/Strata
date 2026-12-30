@@ -1543,6 +1543,7 @@ struct Engine {
 #else
     bool pp_tile = [] { const char* v = std::getenv("NCX_PP_TILE"); return v ? (std::atoi(v) != 0) : true; }();  // default ON on CUDA: tile oversized M through PP workspace
 #endif
+    size_t row_buf_bytes = 0;
     uint8_t* d_row_buf = nullptr;  // single aliased device arena for decode/prefill row scratch
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
     // decode copy overlap (Ampere class and any pool run): the routed branch is split around the mixer + shared expert so the PCIe copies of the missed experts run on a second stream while the mixer computes
@@ -4056,6 +4057,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         dmode = 0;
         const size_t row_bytes = arena_used + 256;
         d_row_buf = dalloc<uint8_t>(row_bytes);
+        row_buf_bytes = row_bytes;
         d_arena = d_row_buf;
         arena_cap = row_bytes;
         arena_used = 0;
@@ -4183,17 +4185,32 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 
 void Engine::alloc_row_scratch(size_t T) {
     xs.compact_rdna3 = !pack.is_gguf && pack.profile == 0 && !peer && arch.cls == ncx::ArchClass::RDNA3;
-    d_emb_raw = dalloc<uint8_t>(T * emb_row_bytes);
-    d_streams = dalloc<float>(T * R * H);
-    d_ids = dalloc<int>(T);
-    d_emb = dalloc<bf16>(T * H);
-    d_normed = dalloc<bf16>(T * H);
-    d_shortcut = dalloc<bf16>(T * H);
-    d_mixer = dalloc<bf16>(T * H);
-    d_ffn_in = dalloc<bf16>(T * H);
-    d_ffn_out = dalloc<bf16>(T * H);
-    d_shared_out = dalloc<bf16>(T * H);
-    d_routed_out = dalloc<bf16>(T * H);
+    // Prefill replaces every row pointer after draining both streams.
+    // Place independent arrays in the idle steady allocation first. Use
+    // the same layout during sizing, without splitting any one array or
+    // touching the overlapping mixer and expert sections below.
+    const bool reuse = pp_aliasing && xs.compact_rdna3 && d_row_buf && !cpool &&
+                       !mtp.loaded && !kv_stream_on && !kv_elastic && !pool_elastic;
+    size_t remaining = reuse ? row_buf_bytes : 0;
+    auto row = [&](auto*& dst, size_t n) {
+        using Elem = std::remove_pointer_t<std::remove_reference_t<decltype(dst)>>;
+        const size_t bytes = (n * sizeof(Elem) + 255) & ~size_t(255);
+        if (bytes && bytes <= remaining) {
+            dst = dmode == 2 ? reinterpret_cast<Elem*>(d_row_buf + (row_buf_bytes - remaining)) : nullptr;
+            remaining -= bytes;
+        } else dst = dalloc<Elem>(n);
+    };
+    row(d_emb_raw, T * emb_row_bytes);
+    row(d_streams, T * R * H);
+    row(d_ids, T);
+    row(d_emb, T * H);
+    row(d_normed, T * H);
+    row(d_shortcut, T * H);
+    row(d_mixer, T * H);
+    row(d_ffn_in, T * H);
+    row(d_ffn_out, T * H);
+    row(d_shared_out, T * H);
+    row(d_routed_out, T * H);
     const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
     static const bool gdp_fast_env = (!std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0) && !std::getenv("NCX_NO_WY");
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
