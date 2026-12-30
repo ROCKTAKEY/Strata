@@ -138,11 +138,22 @@ static bool launch_topk_par(
 #if defined(STRATA_USE_HIP)
     // For Compact decode and short verification windows on gfx1101, one
     // block per row avoids a serial bin search or nine separate launches.
-    // Keep the wider histogram for long rows and the parallel path above 64K.
+    // Limit each register-cached variant to its B * R scores. Beyond
+    // 32K use multiple output tiles and above 64K use the parallel path.
     if (hipgemm::g_compact_i8 && T > 0 && T <= 8 && topk == 2048 &&
         stride == pos_start + T && stride > topk && stride <= 65536) {
-        if (stride <= 16384)
-            k_compact_stable<1024, 8, 8, 4><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        if (stride <= 4096)
+            k_compact_stable<1024, 4, 9, 4, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 8192)
+            k_compact_stable<1024, 8, 8, 8, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 12288)
+            k_compact_stable<1024, 8, 8, 12, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 16384)
+            k_compact_stable<1024, 8, 8, 16, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 24576)
+            k_compact_stable<1024, 8, 8, 24, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 32768)
+            k_compact_stable<1024, 8, 10, 32, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
         else
             k_compact_stable<1024, 4, 11, 16><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
         return true;

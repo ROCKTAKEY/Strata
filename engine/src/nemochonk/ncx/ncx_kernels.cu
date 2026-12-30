@@ -1943,7 +1943,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 namespace ncx::dsapp {
 // Find the same ordered-float threshold with striped counters. The
 // scores are never requantized. Stop once the entire boundary bin fits.
-template<int B, int Copies, int Bits, int R>
+template<int B, int Copies, int Bits, int R, bool Cache = false>
 __global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ scores, int stride,
                                     int32_t* __restrict__ rows, int start) {
     constexpr int bins = 1 << Bits;
@@ -1955,6 +1955,18 @@ __global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ 
         for (int j = tid; j < 2048; j += B) dst[j] = j < len ? j : -1;
         return;
     }
+    static_assert(R <= 32 && R * B <= 32768, "packed counts and per-lane selection masks");
+    // A cached row fits in a single output tile. Fetch its ordered
+    // scores in emission order once for all radix passes and the scan.
+    const int first = (tid / 32) * R * 32 + lane;
+    unsigned keys[Cache ? R : 1];
+    if constexpr (Cache) {
+        #pragma unroll
+        for (int j = 0; j < R; ++j) {
+            const int pos = first + j * 32;
+            keys[j] = pos < len ? ord_u32(row[pos]) : 0;
+        }
+    }
     __shared__ unsigned hist[bins * Copies], pref, rem, done;
     if (!tid) { pref = 0; rem = 2048; done = 0; }
     __syncthreads();
@@ -1965,10 +1977,19 @@ __global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ 
         const unsigned prefix = pref, need = rem;
         for (int i = tid; i < bins * Copies; i += B) hist[i] = 0;
         __syncthreads();
-        for (int j = tid; j < len; j += B) {
-            const unsigned key = ord_u32(row[j]);
-            if ((key & mask) == prefix)
-                atomicAdd(&hist[((key >> shift) & (bins - 1)) * Copies + (tid & (Copies - 1))], 1u);
+        if constexpr (Cache) {
+            #pragma unroll
+            for (int j = 0; j < R; ++j) {
+                const unsigned key = keys[j];
+                if (first + j * 32 < len && (key & mask) == prefix)
+                    atomicAdd(&hist[((key >> shift) & (bins - 1)) * Copies + (tid & (Copies - 1))], 1u);
+            }
+        } else {
+            for (int j = tid; j < len; j += B) {
+                const unsigned key = ord_u32(row[j]);
+                if ((key & mask) == prefix)
+                    atomicAdd(&hist[((key >> shift) & (bins - 1)) * Copies + (tid & (Copies - 1))], 1u);
+            }
         }
         __syncthreads();
         // Each of 256 threads sums one consecutive part of the bins.
@@ -2029,7 +2050,9 @@ __global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ 
         #pragma unroll
         for (int j = 0; j < R; ++j) {
             const bool valid = i + 32 * j < len;
-            const unsigned key = valid ? ord_u32(row[i + 32 * j]) : 0;
+            unsigned key;
+            if constexpr (Cache) key = keys[j];
+            else key = valid ? ord_u32(row[i + 32 * j]) : 0;
             const unsigned above = __ballot_sync(0xffffffffu, valid && key > threshold);
             const unsigned equal = __ballot_sync(0xffffffffu, valid && key == threshold);
             if (valid && key > threshold) gt |= 1u << j;
@@ -2058,6 +2081,7 @@ __global__ void __launch_bounds__(B) k_compact_stable(const float* __restrict__ 
                 dst[ng + (ne < ties ? ne : ties)] = i + 32 * j;
             before += (__popc(above) << 16) + __popc(equal);
         }
+        if constexpr (Cache) break;
         prior_gt += all >> 16;
         prior_eq += all & 65535;
         __syncthreads();
