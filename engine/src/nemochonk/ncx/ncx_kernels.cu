@@ -2566,10 +2566,28 @@ bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st, bool compact) {
 #if defined(STRATA_USE_HIP)
     if (compact && topk == 2048 && T >= 16 && stride > topk && stride <= 131072) {
-        if (stride <= 8192)
+        // With enough independent rows, keep the sortable keys in
+        // registers across radix passes. Short rows and small batches
+        // still favor the streaming kernels on RDNA3.
+        const bool cache = pos_start == stride - T && stride <= 32768 &&
+                           (stride > 8192 ? T >= 160 : T >= 256 &&
+                            (stride >= 5120 || (stride >= 3584 && stride <= 4096)));
+        if (!cache && stride <= 8192)
             dsapp::k_compact_stable<512, 4, 8, 8><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
-        else
+        else if (!cache)
             dsapp::k_compact_stable<1024, 4, 11, 16><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 4096)
+            dsapp::k_compact_stable<512, 8, 8, 8, true><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 8192)
+            dsapp::k_compact_stable<512, 8, 8, 16, true><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 12288)
+            dsapp::k_compact_stable<512, 8, 8, 24, true><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 16384)
+            dsapp::k_compact_stable<512, 8, 8, 32, true><<<T, 512, 0, st>>>(scores, stride, topk_out, pos_start);
+        else if (stride <= 24576)
+            dsapp::k_compact_stable<1024, 8, 8, 24, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
+        else
+            dsapp::k_compact_stable<1024, 8, 8, 32, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
         return;
     }
 #endif
