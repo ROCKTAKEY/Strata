@@ -6273,7 +6273,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
     const int n_stg = (int)pp_stg_groups.size();
     int next_stg = 0;
     const bool filter = !pack.is_gguf && pack.profile == 0 && arch.cls == ncx::ArchClass::RDNA3 &&
-                        !peer && h_ids && ev_ids && std::max(Tmax, pp_max) * TOPK >= NEXP / 32 && M_tot <= 8192;
+                        !peer && h_ids && ev_ids && std::max(Tmax, pp_max) * TOPK >= NEXP / 32 && M_tot <= 32768;
     int issued_limit = filter ? 0 : n_stg;
     auto issue_stg = [&]() {
         if (next_stg >= issued_limit) return;
