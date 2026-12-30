@@ -1165,13 +1165,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
+        const bool ordered_serve = !std::getenv("NCX_SERVE_SUPER") && !std::getenv("NCX_PP_CHUNK") &&
+                                   !has_new_img_tokens && pp_main_end - o >= 8192 && e.pp_max == 4096 && tmax <= e.pp_max &&
+                                   e.xs.compact_rdna3 && !e.tier.full && !e.cpool && !e.mtp.loaded &&
+                                   !e.kv_stream_on && !e.kv_elastic && !e.pool_elastic && ncx::hip_packed_w1_scratch();
 #else
+        constexpr bool ordered_serve = false;
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
-        const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
-        if (allow_super_serve) spare.clear();  // super batches supply their own snapshots
+        const bool allow_super_serve = (serve_super_env || ordered_serve) && !has_new_img_tokens && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve, ordered_serve);
+        if (allow_super_serve && e.pp_lm_on && e.pp_super_T > e.pp_T) spare.clear();  // super batches supply their own snapshots
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;
@@ -1206,6 +1211,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 int round_tot = 0;
                 while (cur < pp_main_end) {
                     const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+                    // Keep short tails on the ordinary small-row kernels.
+                    if (ordered_serve && Tc < 32) break;
                     if (Tc <= 0 || round_tot + Tc > e.pp_super_T || cur + Tc > pp_main_end) break;
                     const int end_pos = cur + Tc;
                     const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % 4096 == 0 || end_pos == pre_tail);
