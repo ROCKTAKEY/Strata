@@ -417,7 +417,20 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             int* b_s = gs.wl + 3 * stride;
             int* b_c = gs.wl + 6 * stride;
             const bool prepack = hip_gen == 11 && sc.compact_rdna3;
-            k_group_pairs_bucket_hip<<<1, prepack ? 512 : 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+            if (prepack && np >= 12288) {
+                // W1 packs its input into sc.h after grouping on this
+                // stream. Its first 768 bytes per pair already cover
+                // the temporary counts and offsets, even at the cutoff.
+                constexpr int parts = 32;
+                auto* offsets = reinterpret_cast<int*>(sc.h);
+                k_bucket_blocks_hip<false><<<parts, 512, 0, st>>>(d_ids, d_pairs, np, offsets, gs.order);
+                k_group_pairs_bucket_hip<parts><<<1, 512, 0, st>>>(
+                    tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng, offsets);
+                k_bucket_blocks_hip<true><<<parts, 512, 0, st>>>(d_ids, d_pairs, np, offsets, gs.order);
+            } else {
+                k_group_pairs_bucket_hip<<<1, prepack ? 512 : 1024, 0, st>>>(
+                    tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+            }
             auto grid = [&](int bucket, int bound) {
                 const int cap = sc.bucket_cap[bucket];
                 return prepack && cap >= 0 ? std::min(bound, std::max(1, cap)) : bound;
