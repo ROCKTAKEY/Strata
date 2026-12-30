@@ -8361,7 +8361,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             if (d_lm_y)
                 ncx::launch_expert_combine(d_lm_y + (size_t)off * TOPK * LAT, d_lm_wts + (size_t)off * TOPK,
-                                           Tc, TOPK, d_zroute, st);
+                                           Tc, TOPK, d_zroute, st, xs.compact_rdna3);
             else
                 ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
@@ -8842,7 +8842,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
         }
-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st, xs.compact_rdna3);
         pp.active = false;
         return;
     }
@@ -8891,7 +8891,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
         }
         if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
         if (phase == 4) {  // speculative first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
-            ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+            ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st, xs.compact_rdna3);
             return;
         }
         CK(cudaEventSynchronize(ev_ids));
@@ -9447,7 +9447,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
         if (!pp.redo) return;  // nothing missed: the combine queued in phase 4 is the result
     }
     // Peer and TP=2 modes use phase 0 only and combine partial sums across GPUs in forward().
-    if (!peer && !tp_on()) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+    if (!peer && !tp_on()) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st, xs.compact_rdna3);
 }
 
 void Engine::clear_slot(int slot) {
@@ -12364,7 +12364,7 @@ static int ncx_main_impl(int argc, char** argv) {
             {
                 for (int w = 0; w < it2; ++w) {
                     CK(cudaEventRecord(e0, e.st));
-                    ncx::launch_expert_combine(e.xs.y, e.d_topk_wts, Tk, TOPK, e.d_zroute, e.st);
+                    ncx::launch_expert_combine(e.xs.y, e.d_topk_wts, Tk, TOPK, e.d_zroute, e.st, e.xs.compact_rdna3);
                     CK(cudaEventRecord(e1, e.st));
                     CK(cudaEventSynchronize(e1));
                     float a1 = 0;
