@@ -965,7 +965,7 @@ struct Engine {
             // frequently used expert half a decode step per decayed hit.
             const uint64_t priority = tier.clock + (uint64_t)(tier.heat[g] * (TOPK * pack.moe_ids.size() * 0.5f));
             if (!u.copy[g]) {
-                if (tier.heat[g] <= 2.f) {
+                if (tier.heat[g] <= (!cpool && keep_homeless ? 1.25f : 2.f)) {
                     fetch_expert(g, s, stream);
                     return;
                 }
@@ -2624,7 +2624,7 @@ struct Engine {
     // Give an inactive device-only expert a RAM copy before the next
     // eviction, so a partial RAM tier does not freeze the entire hot set.
     // The host range comes from a *different*, still resident duplicate.
-    bool back_next(int s, uint32_t bytes, std::vector<char>& protect, uint64_t start) {
+    bool back_next(int s, uint32_t bytes, std::vector<char>& protect, uint64_t start, int cached = -1) {
         if (s < 0 || s >= vlru.nhot_cap || tier.slot_cap[s] != bytes || tier.slot_g[s] < 0 ||
             source_home(tier.slot_g[s]) != HOME_PINNED) return false;
         int cold = -1, donor = -1;
@@ -2634,6 +2634,7 @@ struct Engine {
             if (u >= 0 && !protect[u] && tier.slot_g[u] >= 0 &&
                 source_home(tier.slot_g[u]) == HOME_PACK &&
                 (cold < 0 || tier.last[u] < tier.last[cold])) cold = u;
+            if (cached >= 0) continue;
             int t = vlru.tail[first + l];
             if (t >= 0 && t != s && tier.last[t] < start && !protect[t] && tier.slot_g[t] >= 0 &&
                 source_home(tier.slot_g[t]) == HOME_PINNED &&
@@ -2642,8 +2643,9 @@ struct Engine {
                 (!uploads.active || !uploads.aliased[tier.slot_g[t]]) &&
                 (donor < 0 || tier.last[t] > tier.last[donor])) donor = t;
         }
-        if (cold < 0 || donor < 0 || tier.clock - tier.last[cold] <= 2 * (tier.clock - tier.last[s])) return false;
-        const int g = tier.slot_g[cold], keep = tier.slot_g[donor];
+        if (cold < 0 || (cached < 0 && donor < 0) ||
+            tier.clock - tier.last[cold] <= 2 * (tier.clock - tier.last[s])) return false;
+        const int g = tier.slot_g[cold], keep = cached >= 0 ? cached : tier.slot_g[donor];
         if (pack.experts[g].bytes != bytes || pack.experts[keep].bytes != bytes) return false;
         if (!save_stream) {
             CK(cudaStreamCreateWithFlags(&save_stream, cudaStreamNonBlocking));
@@ -7167,10 +7169,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
             // The scratch slot can also receive its bytes on a ring wrap.
             const bool cached = rotate && tier.nscratch >= TOPK && !uploads.regions.empty() &&
                                 uploads.copy[g] && source_home(g) == HOME_PINNED;
-            const int s = cached ? -1 : pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
-            if (rotate && source_home(g) == HOME_PINNED && back_next(s, bytes_g, protect, start)) {
+            // A reused upload can supply the new slot directly, so its
+            // pinned home is free to back a cold, device-only resident.
+            const bool promote = cached && tier.heat[g] >= 4.f;
+            int s = -1;
+            if (!cached || promote)
+                s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
+            if (rotate && source_home(g) == HOME_PINNED && back_next(s, bytes_g, protect, start, promote ? g : -1))
                 saved = true;
-            }
+            else if (promote)
+                s = -1;
             if (s < 0) {
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (ss < tier.nslots) {
@@ -7232,7 +7240,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool published) {
                 tier.res[(size_t)gv] = -1;
                 tab_dirty[(size_t)(gv / NEXP)] = 1;
             }
-            if (T == 1 && !kcopy && !pp.early && !pp_on) fetch_decode_expert(g, s, sf);
+            if (promote) {
+                // Materialize before another miss can recycle the upload.
+                // Both actions run in order on the copy stream.
+                copy_saved_expert(g, s, sf);
+            } else if (T == 1 && !kcopy && !pp.early && !pp_on) fetch_decode_expert(g, s, sf);
             else fetch_expert(g, s, sf);
             tier.res[(size_t)g] = s;
             tab_dirty[(size_t)l.moe_slot] = 1;
