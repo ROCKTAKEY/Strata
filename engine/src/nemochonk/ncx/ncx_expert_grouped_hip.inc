@@ -576,13 +576,24 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
             const uint8_t* wb = base;
             const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
 #if defined(__GFX11__)
+            // One 512-column tile has 16 MXFP4 exponents. Fetch the
+            // row once before consuming its 32-column groups.
+            static_assert(KT == 512);
+            uint4 exponents;
+            __builtin_memcpy(&exponents, sb + (size_t)row * (COLS >> 5) + kt * (KT >> 5), sizeof(exponents));
             #pragma unroll (NT_M == 2 ? 4 : 2)
 #else
             #pragma unroll 1
 #endif
             for (int lk32 = 0; lk32 < KT; lk32 += 32) {
                 const int gk32 = kt * KT + lk32;
+#if defined(__GFX11__)
+                const uint32_t word = lk32 < 256 ? (lk32 < 128 ? exponents.x : exponents.y)
+                                                 : (lk32 < 384 ? exponents.z : exponents.w);
+                const uint32_t e = (word >> (((lk32 >> 5) & 3) * 8)) & 255u;
+#else
                 const uint32_t e = sb[(size_t)row * (COLS >> 5) + (gk32 >> 5)];
+#endif
                 const float wsc = (e == 255u) ? 0.f : 0.5f * __uint_as_float(e << 23);
                 ncx_i8 itile[NT_M];
                 #pragma unroll
