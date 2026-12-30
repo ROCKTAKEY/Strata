@@ -418,9 +418,13 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             int* b_c = gs.wl + 6 * stride;
             const bool prepack = hip_gen == 11 && sc.compact_rdna3;
             k_group_pairs_bucket_hip<<<1, prepack ? 512 : 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
-            const int g0 = std::min(512, np);
-            const int g1 = std::min(512, np / 17 + 1);
-            const int g2 = np / 33 + 1;
+            auto grid = [&](int bucket, int bound) {
+                const int cap = sc.bucket_cap[bucket];
+                return prepack && cap >= 0 ? std::min(bound, std::max(1, cap)) : bound;
+            };
+            const int g0 = grid(0, std::min(512, np));
+            const int g1 = grid(1, std::min(512, np / 17 + 1));
+            const int g2 = grid(2, np / 33 + 1);
             if (prepack) {
                 // Keep the packed input live for all W1 blocks. Their
                 // outputs go straight to the two W2 input buffers.

@@ -24,6 +24,9 @@ struct ExpertScratch {
     float* y = nullptr;   // [P,768]
     int8_t* aq = nullptr; // [P,8192] activation planes of the second matrix (Ampere int8 expert path, ncx_sm86_experts.cuh)
     float* as = nullptr;  // [P,32] its per-128 scales
+    // Optional bounds on the 16-, 32- and 64-row RDNA3 work lists.
+    // These travel with a single launch, never with the shared tables.
+    int bucket_cap[3] = {-1, -1, -1};
 };
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
