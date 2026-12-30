@@ -250,6 +250,23 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
 
 #else
 #include "ncx_expert_grouped_hip.inc"
+
+static int hip_grouped_gpc() {
+    static const int gpc = std::getenv("NCX_HIP_GPC") ? std::atoi(std::getenv("NCX_HIP_GPC")) : 0;
+    return gpc;
+}
+
+static bool hip_bucketed_wmma() {
+    static const int bucket = std::getenv("NCX_HIP_BUCKET") ? std::atoi(std::getenv("NCX_HIP_BUCKET")) : 1;
+    return hip_grouped_gpc() == 0 && bucket != 0;
+}
+
+// Short tails and unavailable grouped scratch fall back to the pair
+// kernels. They must also be quantized so they use aq/as and never h.
+bool hip_packed_w1_scratch() {
+    return g_grouped_on && g_grouped_i8 == 1 && !g_grouped_dp4a &&
+           g_expert_i8 == 1 && !g_expert_mode && hip_grouped_arch_gen() == 11 && hip_bucketed_wmma();
+}
 #endif  // !STRATA_USE_HIP
 
 struct GroupedScratch {
@@ -393,9 +410,8 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     }
 #else
     if (hip_use_i8) {
-        static const int gpc_env = std::getenv("NCX_HIP_GPC") ? std::atoi(std::getenv("NCX_HIP_GPC")) : 0;
-        static const int bkt_env = std::getenv("NCX_HIP_BUCKET") ? std::atoi(std::getenv("NCX_HIP_BUCKET")) : 1;
-        if (gpc_env == 0 && bkt_env != 0) {
+        const int gpc_env = hip_grouped_gpc();
+        if (hip_bucketed_wmma()) {
             const int stride = gs.cap2;
             int* b_e = gs.wl;
             int* b_s = gs.wl + 3 * stride;

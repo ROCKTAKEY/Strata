@@ -18,7 +18,7 @@ struct ExpertScratch {
     bool compact_rdna3 = false;
     float* zp = nullptr;  // [T,768]
     float* zh = nullptr;  // [T,768]
-    float* h = nullptr;   // [P,4096]
+    float* h = nullptr;   // [P,4096], or packed latent + scales during Compact RDNA3 prefill
     float* a = nullptr;   // [P,4096] (unused since the activation is fused into the w2 kernel)
     const __nv_bfloat16* z = nullptr;  // latent input of the current call
     float* y = nullptr;   // [P,768]
@@ -38,6 +38,9 @@ extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activa
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
+#if defined(STRATA_USE_HIP)
+bool hip_packed_w1_scratch();
+#endif
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
 void set_expert_f16(bool on);  // sm_60 FP16 HFMA2 decode experts (ncx_s60_decode.cuh)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)

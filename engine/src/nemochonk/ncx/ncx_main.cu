@@ -4320,7 +4320,14 @@ void Engine::alloc_row_scratch(size_t T) {
         if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
-        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
+        size_t h_stride = IDIM;
+#if defined(STRATA_USE_HIP)
+        // Only a borrowed prefill can discard the full h tile. Decode
+        // also lends that tile to the prefix checkpoint path.
+        if (reuse && ncx::hip_packed_w1_scratch())
+            h_stride = LAT / sizeof(float) + LAT / 128;  // int8 latent, one float scale per 128 values
+#endif
+        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * h_stride);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
