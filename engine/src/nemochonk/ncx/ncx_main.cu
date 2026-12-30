@@ -5709,9 +5709,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
             cand = std::max(T, ((cand / T) - 1) * T);
         }
     }
-    // Automatic batching needs room for two full chunks. Otherwise
-    // leave the pool and single-chunk path exactly as they were.
-    if (ordered && super_T < 2 * T) { allow_super = false; super_T = T; }
+    // Require room for two full chunks or the entire shorter
+    // request. Respect a smaller explicit batch or memory limit.
+    if (ordered && super_T < std::min(n_tokens, 2 * T)) { allow_super = false; super_T = T; }
     const bool use_multi = (super_T > T);
     // The round size above is unchanged. Once it is known, omit
     // the duplicate chunk arrays from both sizing and carving.
