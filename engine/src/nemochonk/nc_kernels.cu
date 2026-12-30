@@ -913,14 +913,17 @@ k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
 #if defined(STRATA_USE_HIP)
 // Share the launch, with the two original accumulation chains and
 // conversions. The router logits stay in FP32 until top-k selection.
-__global__ void __launch_bounds__(128,4)
+// More waves per block reduce the number of workgroups for the
+// single-token router and latent projection on Compact RDNA3.
+template<int Block, int FixedK>
+__global__ void __launch_bounds__(Block, 2)
 k_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
                   int N, int D, int K) {
-    const int i = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int i = blockIdx.x * (Block / 32) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (i >= N + D) return;
     const bool gate_row = i < N;
-    const float dot = bf16_dot_row(x, gate_row ? gate : down, gate_row ? i : i-N, lane, K);
+    const float dot = bf16_dot_row(x, gate_row ? gate : down, gate_row ? i : i-N, lane, FixedK ? FixedK : K);
     if (lane == 0) {
         if (gate_row) router[i] = dot;
         else latent[i-N] = nc_f32_to_bf16_dev(dot);
@@ -929,7 +932,12 @@ k_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_
 
 void nc_compact_project(const __nv_bfloat16* x, const __nv_bfloat16* gate, const __nv_bfloat16* down, float* router, __nv_bfloat16* latent,
                         int N, int D, int K, cudaStream_t st) {
-    k_compact_project<<<(N+D+3)/4,128,0,st>>>(x, gate, down, router, latent, N, D, K);
+    if (K == 3072) {
+        constexpr int block = 896, rows = block / 32;
+        k_compact_project<block, 3072><<<(N + D + rows - 1) / rows, block, 0, st>>>(x, gate, down, router, latent, N, D, K);
+    } else {
+        k_compact_project<128, 0><<<(N + D + 3) / 4, 128, 0, st>>>(x, gate, down, router, latent, N, D, K);
+    }
 }
 #endif
 
