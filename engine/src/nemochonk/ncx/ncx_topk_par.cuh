@@ -246,12 +246,20 @@ static bool launch_topk_par(
     static const bool tkp_on = !std::getenv("NCX_TOPK_PAR") || std::atoi(std::getenv("NCX_TOPK_PAR")) != 0;
     if (!tkp_on) return false;
 #if defined(STRATA_USE_HIP)
-    // For Compact decode and short verification windows on gfx1101, one
-    // block per row avoids a serial bin search or nine separate launches.
-    // Limit each register-cached variant to its B * R scores. Beyond
-    // 32K use multiple output tiles and above 64K use the parallel path.
+    // The single-block variants cache at most B * R keys through 32K.
+    // Above 48K the streaming variant needs a fourth output tile. Split
+    // those long rows across workgroups when scratch is available.
     if (hipgemm::g_compact_i8 && T > 0 && T <= 8 && topk == 2048 &&
-        stride == pos_start + T && stride > topk && stride <= 65536) {
+        stride == pos_start + T && stride > topk && stride <= 131072) {
+        if (stride > 49152 && scratch && scratch_words >= (size_t)T * TKP_ROW_WORDS) {
+            cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
+            if (T < 4)
+                launch_compact_chunks<1024>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
+            else
+                launch_compact_chunks<2048>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
+            return true;
+        }
+        if (stride > 65536) return false;  // preserve the no-scratch fallback
         if (stride <= 4096)
             k_compact_stable<1024, 4, 9, 4, true><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start);
         else if (stride <= 8192)
@@ -274,16 +282,6 @@ static bool launch_topk_par(
         !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
     const dim3 grid(chunks, T);
     cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
-#if defined(STRATA_USE_HIP)
-    if (hipgemm::g_compact_i8 && topk == 2048 && stride == pos_start + T &&
-        stride > 65536 && stride <= 131072) {
-        if (T < 4)
-            launch_compact_chunks<1024>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
-        else
-            launch_compact_chunks<2048>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
-        return true;
-    }
-#endif
     k_tkp_hist<0><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
     k_tkp_find<0><<<T, 256, 0, st>>>(scratch, topk);
     k_tkp_hist<1><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
