@@ -223,6 +223,21 @@ __global__ void __launch_bounds__(256) k_compact_chunk(
         }
     }
 }
+
+// Longer verification windows already supply multiple rows of work.
+// Let those blocks cover more keys to reduce histogram and scan traffic.
+template<int Tile>
+static void launch_compact_chunks(const float* scores, int stride, int32_t* topk_out, int pos_start,
+                                  int T, int topk, uint32_t* scratch, cudaStream_t st) {
+    static_assert(Tile * TKP_MAX_CHUNKS >= 131072, "scratch must cover every tile");
+    const dim3 tiles((stride + Tile - 1) / Tile, T);
+    k_compact_chunk<0, 8, Tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+    k_compact_chunk<1, 2, Tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+    k_compact_chunk<2, 2, Tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+    k_compact_chunk<3, 2, Tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+    k_compact_chunk<4, 1, Tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
+    k_tkp_emit<Tile><<<tiles, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
+}
 #endif
 
 static bool launch_topk_par(
@@ -262,15 +277,10 @@ static bool launch_topk_par(
 #if defined(STRATA_USE_HIP)
     if (hipgemm::g_compact_i8 && topk == 2048 && stride == pos_start + T &&
         stride > 65536 && stride <= 131072) {
-        constexpr int tile = 1024;
-        static_assert(tile * TKP_MAX_CHUNKS >= 131072, "scratch must cover every tile");
-        const dim3 tiles((stride + tile - 1) / tile, T);
-        k_compact_chunk<0, 8, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
-        k_compact_chunk<1, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
-        k_compact_chunk<2, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
-        k_compact_chunk<3, 2, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
-        k_compact_chunk<4, 1, tile><<<tiles, 256, 0, st>>>(scores, stride, pos_start, scratch);
-        k_tkp_emit<tile><<<tiles, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
+        if (T < 4)
+            launch_compact_chunks<1024>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
+        else
+            launch_compact_chunks<2048>(scores, stride, topk_out, pos_start, T, topk, scratch, st);
         return true;
     }
 #endif
