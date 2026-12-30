@@ -1619,8 +1619,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
+        // A second chunk of at least 128 tokens amortizes staging
+        // on Compact RDNA3. Keep the normal path for shorter tails.
         const bool ordered_serve = !std::getenv("NCX_SERVE_SUPER") && !std::getenv("NCX_PP_CHUNK") &&
-                                   !has_new_img_tokens && pp_main_end - o >= 8192 && e.pp_max == 4096 && tmax <= e.pp_max &&
+                                   !has_new_img_tokens && e.pp_max == 4096 && tmax <= e.pp_max &&
+                                   pp_main_end - o >= e.pp_max + 128 &&
                                    e.xs.compact_rdna3 && !e.tier.full && !e.cpool && !e.mtp.loaded &&
                                    !e.kv_stream_on && !e.kv_elastic && !e.pool_elastic && ncx::hip_packed_w1_scratch();
 #else
