@@ -1346,6 +1346,7 @@ struct Engine {
     float* d_lm_streams = nullptr;
     bf16* d_lm_latent = nullptr;
     double* d_lm_zacc = nullptr;
+    float* d_lm_y = nullptr;
     int32_t* d_lm_ids = nullptr;
     float* d_lm_wts = nullptr;
     // P22: O(1) bucketed LRU victim lists per (size_class, moe_layer) so pick_victim checks <=28 bucket heads instead of 11K slots.
@@ -1462,7 +1463,7 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false, bool ordered = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
@@ -7354,7 +7355,7 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
 
 // sp-pp-pool + Milestone 1 + P07/P15: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, bool ordered) {
     if (n_tokens > 1) {
         restore_upload_slots();
         if (uploads.extra) uploads.release_staging();
@@ -7413,7 +7414,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const int pf_half_est = std::max(1, nscr_total / 2);
     const size_t max_stg_groups = n_moe * (size_t)((NEXP + pf_half_est - 1) / pf_half_est);
     const size_t tab_need = (n_moe + max_stg_groups) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
-    const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + (size_t)LAT * 8 + (size_t)TOPK * 4 + (size_t)TOPK * 4;
+    const size_t routed_bytes = (size_t)LAT * (ordered ? TOPK * sizeof(float) : sizeof(double));
+    const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + routed_bytes + (size_t)TOPK * 4 + (size_t)TOPK * 4;
     const size_t zacc_s1_need = (size_t)T * LAT * 8 + 256;
 
     // When --kv-resident streamed host KV is active and prefill exceeds res_cells, reserve a reusable 1-layer VRAM
@@ -7458,6 +7460,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
             cand = std::max(T, ((cand / T) - 1) * T);
         }
     }
+    // Automatic batching needs room for two full chunks. Otherwise
+    // leave the pool and single-chunk path exactly as they were.
+    if (ordered && super_T < 2 * T) { allow_super = false; super_T = T; }
     const bool use_multi = (super_T > T);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
     // Borrow a larger d_idx_scores from the prefill arena so k_dsa_indexer_scores_fast (64x64 mma.sync) stays active past 131K/262K
@@ -7583,6 +7588,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
+    d_lm_y = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
     if (kv_mir_plan_cells > 0) {
@@ -7648,7 +7654,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         if (use_multi) {
             d_lm_streams = dalloc<float>((size_t)super_T * R * H);
             d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
-            d_lm_zacc = dalloc<double>((size_t)super_T * LAT);
+            if (ordered) d_lm_y = dalloc<float>((size_t)super_T * TOPK * LAT);
+            else d_lm_zacc = dalloc<double>((size_t)super_T * LAT);
             d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
             d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
         } else {
@@ -7781,6 +7788,7 @@ void Engine::pp_end() {
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
+    d_lm_y = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
     if (pp_saved_idx_scores != nullptr) {
@@ -8242,18 +8250,27 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
         peer_fill(M_tot);
-        for (int c = 0; c < S; ++c) {
-            const int off = chunks[(size_t)c].off;
-            const int Tc = chunks[(size_t)c].len;
-            ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-            ncx::set_expert_rows(Tc);
-            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-            ncx::launch_expert_combine_accum_f64(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
-            zacc_ready = off + Tc;
-            peer_drain_one();
-            peer_drain_one();
-        }
+        // HIP normally combines the TOPK results in router order with
+        // FP32 FMAs. A partial sum per staging group changes that order.
+        // Keep each pair in its own slot until all groups have run, then
+        // use the ordinary combine kernel once per chunk.
+        auto run_group = [&](const ncx::ExpDesc* tab, bool first) {
+            for (const auto& ch : chunks) {
+                const size_t pair = (size_t)ch.off * TOPK;
+                auto scratch = xs;
+                if (d_lm_y) scratch.y = d_lm_y + pair * LAT;
+                ncx::launch_expert_prep(d_lm_latent + (size_t)ch.off * LAT, ch.len, scratch, st);
+                ncx::set_expert_rows(ch.len);
+                ncx::launch_expert_pairs(tab, d_lm_ids + pair, nullptr, ch.len * TOPK, TOPK, CLAMP, d_e8p, scratch, st);
+                if (!d_lm_y)
+                    ncx::launch_expert_combine_accum_f64(tab, d_lm_ids + pair, scratch.y, d_lm_wts + pair,
+                                                         ch.len, TOPK, d_lm_zacc + (size_t)ch.off * LAT, first, st);
+                if (first) zacc_ready = ch.off + ch.len;
+                peer_drain_one();
+                peer_drain_one();
+            }
+        };
+        run_group(d_tab_res, true);
         pmark("super_res");
         const int g0 = pp_layer_g0[(size_t)l.moe_slot];
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
@@ -8294,17 +8311,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 d_tab_g = d_pp_r4_tabs + (size_t)gi * NEXP;
             }
 #endif
-            for (int c = 0; c < S; ++c) {
-                const int off = chunks[(size_t)c].off;
-                const int Tc = chunks[(size_t)c].len;
-                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-                ncx::set_expert_rows(Tc);
-                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-                ncx::launch_expert_combine_accum_f64(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                                     Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
-                peer_drain_one();
-                peer_drain_one();
-            }
+            run_group(d_tab_g, false);
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
@@ -8316,7 +8323,11 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
             d_streams = d_lm_streams + (size_t)off * R * H;
-            ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
+            if (d_lm_y)
+                ncx::launch_expert_combine(d_lm_y + (size_t)off * TOPK * LAT, d_lm_wts + (size_t)off * TOPK,
+                                           Tc, TOPK, d_zroute, st);
+            else
+                ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
             if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, Tc, d_routed_out);
             else bf16_linear(d_znorm, l.up, d_routed_out, Tc, H, LAT);
