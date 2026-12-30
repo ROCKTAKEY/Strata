@@ -208,12 +208,24 @@ __device__ __forceinline__ ncx_ifrag ncx_load_a_i8_swz(const int8_t* xs, int row
 #endif
 }
 
+// Select the signed magnitude in each byte. A high bit in each
+// minuend keeps the four byte negations independent, including zero.
+__device__ __forceinline__ int ncx_e8p_signed4(uint32_t mag, uint32_t signs) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+    const uint32_t select = (signs * 0x00810204u) & 0x04040404u;
+    const uint32_t neg = (0x80808080u - (mag & 0x7f7f7f7fu)) ^ (~mag & 0x80808080u);
+    return (int)__builtin_amdgcn_perm(neg, mag, 0x03020100u | select);
+#else
+    return (int)neg_bytes(mag, sign_mask4(signs));
+#endif
+}
+
 // Decode one 8-weight codec chunk (E8P or S3_K) directly into 2 packed signed int32 words (8 int8 weights)
 __device__ __forceinline__ void ncx_dec8_i8_sk(int code, const SbRaw& r, int& w0, int& w1) {
     if (code == DC_E8P) {
         const uint32_t sg = r.a >> 8;
-        w0 = (int)neg_bytes(r.b, sign_mask4(sg & 0xFu));
-        w1 = (int)neg_bytes(r.c, sign_mask4((sg >> 4) & 0xFu));
+        w0 = ncx_e8p_signed4(r.b, sg & 0xFu);
+        w1 = ncx_e8p_signed4(r.c, (sg >> 4) & 0xFu);
     } else {
         w0 = ncx_s3_unpack4(r.a & 0xFFu, r.b & 0xFu);
         w1 = ncx_s3_unpack4((r.a >> 8) & 0xFFu, (r.b >> 4) & 0xFu);
