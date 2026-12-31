@@ -35,7 +35,7 @@ def wire(body) -> bytes:
 
 
 class PeerStall(unittest.TestCase):
-    def server(self, script: str):
+    def server(self, script: str, *, send_buffer=None):
         """A server whose handler was built with the short deadline.  PEER_STALL_S is read where the handler class is
         made, so it has to be patched around serve() rather than around the requests."""
         with mock.patch.object(server, "PEER_STALL_S", STALL):
@@ -43,6 +43,10 @@ class PeerStall(unittest.TestCase):
             svc = Service(MockEngine(tok, script, max_context=65536), tok,
                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
             httpd = serve(svc, port=0)
+        if send_buffer is not None:
+            # The accepted sockets inherit the listener's limit. Reach a blocked write
+            # even when the host has large TCP buffers and mock tokens arrive slowly.
+            httpd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         return httpd.server_address[1]
@@ -65,7 +69,7 @@ class PeerStall(unittest.TestCase):
             s.close()
 
     def test_a_stream_nobody_reads_does_not_hold_the_turn(self):
-        port = self.server(LONG)
+        port = self.server(LONG, send_buffer=8192)
         slow = socket.create_connection(("127.0.0.1", port), timeout=30)
         other = None
         try:
