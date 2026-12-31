@@ -60,5 +60,32 @@ class CallScanTests(unittest.TestCase):
                 self.assertEqual(parser._call_end_checked, 0)
 
 
+class IncrementalMarkup(unittest.TestCase):
+    def test_marks_only_matching_strings_in_nested_content(self):
+        tags = {"a.b": "MARK", "a.b.c": "LONG"}
+        data = ["aXb", {"nested": ["untouched", "a.b.c", 17]}]
+        with patch.object(frontend, "_mark", wraps=frontend._mark) as mark:
+            self.assertEqual(frontend._mark_deep(data, tags), ["aXb", {"nested": ["untouched", "MARK.c", 17]}])
+            self.assertEqual(mark.call_count, 1)
+        self.assertFalse(frontend._has_tag(data, {}))
+
+    def test_incomplete_reasoning_call_waits_for_closing_markup(self):
+        tools = [{"name": "write", "parameters": {"properties": {"text": {"type": "string"}}}}]
+        parser = frontend.OutputParser(thinking=True, tools=tools)
+        parser.feed("<tool_call><function=write><parameter=text>")
+        self.assertEqual(parser.state, "rcall")
+        with patch.object(frontend, "call_end", wraps=frontend.call_end) as walk:
+            for _ in range(100):
+                self.assertEqual(parser.feed("abcdefgh"), [])
+            self.assertEqual(walk.call_count, 0)
+        events = []
+        for ch in "</parameter></function></tool_call></think>":
+            events.extend(parser.feed(ch))
+        events.extend(parser.finish())
+        calls = [event.call for event in events if event.call]
+        self.assertEqual([call.name for call in calls], ["write"])
+        self.assertEqual(calls[0].arguments, {"text": "abcdefgh" * 100})
+
+
 if __name__ == "__main__":
     unittest.main()
