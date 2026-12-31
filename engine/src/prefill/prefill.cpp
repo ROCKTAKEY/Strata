@@ -1590,8 +1590,14 @@ struct Stager {
                 if (gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
+                static const bool off_host = [] {
+                    const char* v = std::getenv("STRATA_STAGER_OFF_HOST");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                // Respect explicit stager and auxiliary CPU policies before avoiding the host's core.
                 if (keep) strata::aux_cpus::note_owned_thread();
-                else strata::aux_cpus::pin_current_thread();
+                else if (!off_host || strata::aux_cpus::enabled() || !strata::aux_cpus::place_off_host())
+                    strata::aux_cpus::pin_current_thread();
                 work();
             });
         return true;

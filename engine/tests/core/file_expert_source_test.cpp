@@ -624,6 +624,29 @@ void test_unbuffered_reads() {
         out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
         require((bool) out, "could not write the synthetic experts.bin");
     }
+#if defined(__linux__)
+    {
+        // A partial RAM budget with holes, consecutive blobs and a different rank order.
+        // Filesystems without O_DIRECT must produce the very same resident bytes.
+        FileExpertSource packed;
+        ExpertCache empty;
+        require(packed.open(dir.path.string(), layers, experts, err), err);
+        const std::vector<std::pair<int32_t, int32_t>> rank{{1, 2}, {0, 2}, {1, 1}, {0, 0}, {1, 0}, {0, 1}};
+        set_env("STRATA_PACKED_READ", "1");
+        set_env("STRATA_VERIFY_PACKED_READ", "1");
+        const bool ready = packed.pin_cache_complement(empty, err, false, {}, -1, 0, 4 * BLOB, &rank);
+        set_env("STRATA_VERIFY_PACKED_READ", nullptr);
+        set_env("STRATA_PACKED_READ", nullptr);
+        require(ready, "pageable packed read failed: " + err);
+        for (size_t i = 0; i < rank.size(); ++i) {
+            const auto [layer, expert] = rank[i];
+            require(packed.has_resident(layer, expert) == (i < 4), "wrong packed complement membership");
+            const uint8_t* actual = packed.blob(layer, expert);
+            const size_t pos = (size_t) (layer * experts + expert) * BLOB;
+            require(actual && std::memcmp(actual, bytes.data() + pos, BLOB) == 0, "packed blob differs");
+        }
+    }
+#endif
     FileExpertSource source;
     require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
     set_env("STRATA_UNBUFFERED_LOAD", "1");

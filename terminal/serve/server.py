@@ -6896,6 +6896,8 @@ class Service:
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
+        self.document_prefix = False
+        self.client_owns_document_pin = False
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         if self.nemochonk:
             self.think_open, self.think_end = nemochonk_dialect.THINK_OPEN, nemochonk_dialect.THINK_CLOSE
@@ -9286,6 +9288,24 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+            if self.document_prefix and req["strata_prefix"].get("tokens"):
+                # The engine has one pin. Give an explicit client pin priority for this service's lifetime.
+                self.client_owns_document_pin = True
+        # A trailing question can change while the exact token prefix stays reusable.
+        elif (req is not None and "strata_prefix" not in req and req.get("strata_checkpoint") is not False
+              and self.document_prefix and self.family is None and not self.client_owns_document_pin
+              and not self.inkling and not self.hy4 and not self.nemochonk and not self.muse
+              and not had_images and not gguf_images and messages
+              and messages[-1].get("role") == "user" and len(ids) >= 3072):
+            content = messages[-1].get("content")
+            if ((len(messages) == 1 and not tools)
+                    or (isinstance(content, str) and len(content) >= 8192)):
+                req["strata_prefix"] = {"tokens": self._document_checkpoint(ids)}
+            elif (tools and any(m.get("role") == "user" for m in messages[:-1])
+                  and all(m.get("role") in ("user", "developer", "system") for m in messages)):
+                # Agents can send workspace context in user turns before the actual task.
+                req["strata_prefix"] = self.resolve_prefix(
+                    {"messages": len(messages) - 1}, messages, tools, kwargs, ids, False)
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -9293,6 +9313,25 @@ class Service:
             return ids, level > 0.0 and not force and continuation_of(messages) != "answer", max_new
         # continue_final_message: going on with the answer, the thinking is over (the parser starts in the answer)
         return ids, thinking and continuation_of(messages) != "answer", max_new
+
+    def _document_checkpoint(self, ids):
+        """Choose a split, never a cache hit. The engine checks the complete token prefix before reuse."""
+        tail = ((len(ids) - 32) // 64) * 64
+        # Remember block fingerprints, so the previous document text is not retained.
+        blocks = [hash(tuple(ids[i:i + 64])) for i in range(0, len(ids) - 63, 64)]
+        ending = hash(tuple(ids[-512:-128]))
+        previous, previous_end, previous_edit = getattr(self, "_document_history", ((), None, 0))
+        boundary = 0
+        if previous_end == ending:
+            for i, (left, right) in enumerate(zip(previous, blocks)):
+                if left != right:
+                    offset = i * 64
+                    if 3072 <= offset <= 64 * min(len(previous), len(blocks)) - 1024:
+                        boundary = offset
+                    break
+        self._document_history = blocks, ending, boundary
+        # Two successive interior edits at the same block justify a split for future branches.
+        return boundary if boundary and boundary == previous_edit else tail
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -14716,6 +14755,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
+        svc.document_prefix = str((cfg.get("env") or {}).get("STRATA_DOCUMENT_PREFIX", "0")) == "1"
         svc._engine_shape = _shape_of_config(getattr(engine, "_rolled_back_cfg", cfg), getattr(engine, "exe", exe))
         svc._component_exe_ref = cfg.get("_component_exe_ref")
         _l_archs = _launcher_gpu_archs(cfg)

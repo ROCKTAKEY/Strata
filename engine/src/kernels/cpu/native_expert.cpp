@@ -702,16 +702,24 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // The exact rows are ggml-cpu's AVX2 single-token dot bit for bit, so they need ggml-cpu itself built for AVX2 and
     // not AVX-512 (ggml_cpu_has_*): a STRATA_ISA_FLOOR build runs ggml's AVX1/SSE dots, a native build on an AVX-512 CPU
     // run with STRATA_FORCE_AVX2=1 runs its AVX-512 one, and both round differently (#2215's guard).
-    static const bool exact_one = [] {
+    static const bool exact_one_allowed = flavour_avx2() && !flavour_avx512();
+    static const bool exact_all = [] {
         const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
-        return v && v[0] == '1' && v[1] == 0 && flavour_avx2() && !flavour_avx512();
+        return v && v[0] == '1' && v[1] == 0;
     }();
+    static const bool exact_iq3s = [] {
+        const char* v = std::getenv("STRATA_CPU_IQ3S_EXACT1");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    // The IQ3_S switch leaves IQ2_S and other formats on their existing paths.
+    const bool exact_one = exact_one_allowed && (exact_all || (exact_iq3s && f.gu_type == 21));
     // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
     // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
     if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() &&
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
         static std::once_flag announced;
-        std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
+        std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=%s active=1\n",
+            exact_all ? "STRATA_CPU_IQ_ALL_EXACT1" : "STRATA_CPU_IQ3S_EXACT1"); });
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
         return;
     }
