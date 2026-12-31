@@ -27,6 +27,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import jinja2
@@ -658,31 +659,33 @@ def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+@lru_cache(maxsize=8)
+def _literal_search(tags: tuple[str, ...]):
+    """Only the vocabulary is cached. Message text stays with its request."""
+    return re.compile("|".join(map(re.escape, tags)) if tags else r"(?!)").search
+
+
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, search=None):
+    if search is None:
+        search = _literal_search(tuple(tags))
     if isinstance(v, str):
-        return _mark(v, tags)
+        return _mark(v, tags) if search(v) else v
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {k: _mark_deep(x, tags, search) for k, x in v.items()}
     if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
+        return [_mark_deep(x, tags, search) for x in v]
     return v
 
 
-_HAS_TAG_RE_CACHE: dict[tuple[str, ...], re.Pattern] = {}
-
-
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS, search=None) -> bool:
+    if search is None:
+        search = _literal_search(tuple(tags))
     if isinstance(v, str):
-        key = tuple(tags)
-        rx = _HAS_TAG_RE_CACHE.get(key)
-        if rx is None:
-            rx = re.compile("|".join(map(re.escape, key))) if key else re.compile(r"(?!)")
-            _HAS_TAG_RE_CACHE[key] = rx
-        return rx.search(v) is not None
+        return search(v) is not None
     if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
+        return any(_has_tag(x, tags, search) for x in v.values())
     if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
+        return any(_has_tag(x, tags, search) for x in v)
     return False
 
 
@@ -1954,6 +1957,8 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
     the call format ends at the first `</tool_call>`, as before.  #6032 R4 (recover): `names` - the declared
     parameters of the call's tool - lets the walk step over damaged openers and elements as parse_tool_call reads them."""
+    if CALL_END not in text:
+        return -1
     seen = set()
     s = text.lstrip()
     pos = len(text) - len(s)
@@ -2067,6 +2072,8 @@ def function_end(text: str, names=None, final: bool = False) -> int:
     """Where a `<function=NAME>...</function>` at the start of `text` ends (just past `</function>`), walking its
     parameters with param_end like call_end does; -1: not complete (or not in the call format).  #10203 (recover): `names`, the declared
     parameters of the call's tool, lets a value the model wrote without its `</parameter>` end where loose_end says."""
+    if FUNC_END not in text:
+        return -1
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith(FUNC_START):
@@ -2875,6 +2882,7 @@ class OutputParser:
         # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
+        self._rcall_open_length = -1
         self.rkind = ""              # what opened the call held in the reasoning ("rcall"): "call", "bare", "invoke" or "fc"
         self.rfc = False             # inside an open `<function_calls>` wrapper in the reasoning (may hold more `<invoke>` calls before `</function_calls>`)
         self.batch = False           # the call being finished is followed by another in the same wrapper
@@ -3721,6 +3729,15 @@ class OutputParser:
         return found[0] if len(found) == 1 else None
 
     def feed(self, delta: str) -> list[Event]:
+        # The previous reasoning call had no closer. Plain text outside the opener
+        # rewrite window can neither complete a tag nor introduce a new one.
+        if (self.state == "rcall" and self._rcall_open_length == len(self.buf)
+                and not self._held and len(self.buf) + len(delta) <= RCALL_MAX
+                and "<" not in delta and self.buf.find("<", max(0, len(self.buf) - _PREFIX_LOOKBACK)) < 0):
+            self.buf += delta
+            self._rcall_open_length = len(self.buf)
+            return []
+        self._rcall_open_length = -1
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
@@ -3747,6 +3764,11 @@ class OutputParser:
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rkind in ("bare", "invoke") else len(FUNCTION_CALLS_START) if self.rkind == "fc" else len(CALL_START)
+                # Every supported closer (including </think> and </invoke>) starts with "</".
+                # Avoid walking an unfinished argument on each token, but still enforce the size limit.
+                if len(self.buf) - lead <= RCALL_MAX and "</" not in self.buf:
+                    self._rcall_open_length = len(self.buf)
+                    return out
                 body = self.buf[lead:]
                 think = body.find(THINK_END)
                 # Claude's `<invoke name="T">...</invoke>` dialect inside the reasoning (bare, `<function_calls>` or `<tool_call>`)
