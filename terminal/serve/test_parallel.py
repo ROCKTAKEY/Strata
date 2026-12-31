@@ -872,6 +872,11 @@ class ParallelService(FakeEngineCase):
         self.assertEqual(self.engine.batch, 2)
         self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
 
+    def drained_work(self):
+        # The handler releases its admission after sending the last response byte.
+        self.assertEqual(self.svc.wait_for_drain(5), 0)
+        return self.get("/v1/telemetry")["work"]
+
     def test_admission_cap_uses_effective_slots_and_rejects_before_stream(self):
         self.start(4, fit=2)
         self.svc.max_queue = 1
@@ -900,7 +905,7 @@ class ParallelService(FakeEngineCase):
             for _ in range(3):
                 self.svc.release_inference()
         self.assertEqual(self.chat("capacity freed")["choices"][0]["message"]["content"], "ok, done.")
-        self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
+        self.assertEqual(self.drained_work()["admission_reserved"], 0)
 
     def test_queue_timeout_serial_fifo_returns_429_and_recovers(self):
         self.start(1)
@@ -919,7 +924,7 @@ class ParallelService(FakeEngineCase):
         finally:
             self.svc.fifo.release()
         self.assertEqual(self.chat("next turn")["choices"][0]["message"]["content"], "ok, done.")
-        self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
+        self.assertEqual(self.drained_work()["admission_reserved"], 0)
 
     def test_queue_timeout_parallel_control_and_stream_formats(self):
         self.start(2)
@@ -948,7 +953,7 @@ class ParallelService(FakeEngineCase):
                             urllib.request.urlopen(req, timeout=10)
                         self.assertEqual(caught.exception.code, 429)
                         self.assertIn("queue_wait_timeout", caught.exception.read().decode())
-            work = self.get("/v1/telemetry")["work"]
+            work = self.drained_work()
             self.assertEqual(work["queue_timeouts"], 6)
             self.assertEqual((work["admission_reserved"], work["waiting"]), (0, 0))
         finally:
@@ -986,7 +991,7 @@ class ParallelService(FakeEngineCase):
         self.assertGreater(overload["summary"]["expected_overload"], 0)
         self.assertEqual(overload["summary"]["failed"], 0)
         self.assertTrue(report["phases"][2]["passed"])
-        self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
+        self.assertEqual(self.drained_work()["admission_reserved"], 0)
 
     def test_benchmark_cancel_suite_releases_batch_queue_and_slots(self):
         self.start(2)
@@ -999,7 +1004,7 @@ class ParallelService(FakeEngineCase):
         self.assertEqual([row["kind"] for row in report["phases"]],
                          ["warmup", "cancel_active", "cancel_queued", "recovery"])
         self.assertEqual(report["phases"][2]["summary"]["companion_successful"], 2)
-        self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
+        self.assertEqual(self.drained_work()["admission_reserved"], 0)
 
     def test_benchmark_prefill_cancel_observes_progress_and_companion_completion(self):
         self.start(2)
@@ -1016,7 +1021,7 @@ class ParallelService(FakeEngineCase):
                         phase["requests"][0]["prompt_tokens_at_close"])
         self.assertEqual(phase["summary"]["client_disconnect_delta"], 1)
         self.assertEqual(phase["summary"]["companion_successful"], 1)
-        self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
+        self.assertEqual(self.drained_work()["admission_reserved"], 0)
         data = (out / "results.json").read_text()
         self.assertNotIn("Explain how a serving system", data)
 

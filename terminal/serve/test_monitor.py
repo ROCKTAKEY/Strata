@@ -215,8 +215,15 @@ class Monitor(unittest.TestCase):
             self.assertTrue(entered.wait(5))
             second = pool.submit(self.chat)
             deadline = time.monotonic() + 5
-            while len(self.svc.api_requests) < 2 and time.monotonic() < deadline:
+            # Registration precedes waiting for the load lock. Start measuring
+            # only once the second handler has actually entered that queue.
+            while time.monotonic() < deadline:
+                with self.svc.status_lock:
+                    if self.svc.status["queued"]:
+                        break
                 time.sleep(0.01)
+            else:
+                self.fail("the second request never entered the load queue")
             self.assertEqual(len(self.svc.api_requests), 2)
             history = self.request("/api/requests")[1]
             self.assertEqual({r["state"] for r in history["requests"]}, {"queued", "loading"})
