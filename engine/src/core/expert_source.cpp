@@ -87,6 +87,7 @@
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
@@ -4605,6 +4606,13 @@ bool FileExpertSource::pin_cache_complement(
         stage_lent_bytes = bytes - before;
     }
 
+#if defined(__linux__)
+    // Only a packed experts.bin has one contiguous blob per expert. Leave the GGUF,
+    // pinned and unbuffered readers (including their placement policies) alone.
+    const char* packed_option = std::getenv("STRATA_PACKED_READ");
+    bool packed_read = packed_option && std::strcmp(packed_option, "1") == 0 &&
+                       !pin && !unmapped_ && fd_ >= 0 && role_ptr_.empty() && maps_.empty() && direct_.empty();
+#endif
     void* arena = nullptr;
     const uint8_t* host = nullptr;
     const uint8_t* device = nullptr;
@@ -4827,7 +4835,10 @@ bool FileExpertSource::pin_cache_complement(
                 else alloc_win_err = GetLastError();
 #endif
             } else {
-                arena = std::malloc((size_t) bytes);
+#if defined(__linux__)
+                if (packed_read && posix_memalign(&arena, 4096, (size_t) bytes) != 0) packed_read = false;
+#endif
+                if (!arena) arena = std::malloc((size_t) bytes);
             }
             if (arena == nullptr) {
 #ifdef STRATA_Q4_LITE
@@ -5080,6 +5091,60 @@ bool FileExpertSource::pin_cache_complement(
         if (fail_msg.empty()) fail_msg = m;
         failed.store(true);
     };
+#if defined(__linux__)
+    // Reopen the mapping's file, even if its original pathname has since been replaced.
+    // A machine without procfs or direct I/O simply uses the existing mapped reader.
+    const int packed_fd = packed_read && bytes && host == arena
+        ? ::open(("/proc/self/fd/" + std::to_string(fd_)).c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC) : -1;
+    std::atomic<unsigned> packed_layers{0};
+    const char* verify = std::getenv("STRATA_VERIFY_PACKED_READ");
+    const bool verify_packed = verify && std::strcmp(verify, "1") == 0;
+    auto read_packed_layer = [&](int64_t layer, uint64_t blob) {
+        constexpr int kBatch = 16;
+        if (packed_fd < 0 || !mapped_blob(layer, n_expert_ - 1) ||
+            blob > (uint64_t) std::numeric_limits<ssize_t>::max() / kBatch) return false;
+        // Contiguous blobs on disk may have different destinations in the resident layout.
+        // A short or unaligned direct read retries the entire layer through the normal path.
+        iovec vectors[kBatch];
+        int count = 0;
+        uint64_t file_offset = 0;
+        auto flush_vectors = [&]() {
+            if (!count) return true;
+            ssize_t got;
+            do { got = preadv(packed_fd, vectors, count, (off_t) file_offset); } while (got < 0 && errno == EINTR);
+            const bool full = got == (ssize_t) (blob * count);
+            count = 0;
+            return full;
+        };
+        uint64_t total = 0;
+        for (int64_t expert = 0; expert < n_expert_; ++expert) {
+            const uint64_t offset = offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+            if (offset == kNoComplement) {
+                if (!flush_vectors()) return false;
+                continue;
+            }
+            if (offset > bytes || blob > bytes - offset) return false;
+            if (!count) file_offset = layer_offsets_[(size_t) layer] + (uint64_t) expert * blob;
+            vectors[count++] = {static_cast<uint8_t*>(arena) + offset, (size_t) blob};
+            total += blob;
+            if (count == kBatch && !flush_vectors()) return false;
+        }
+        if (!flush_vectors()) return false;
+        if (verify_packed) {
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const uint64_t offset = offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+                if (offset == kNoComplement) continue;
+                if (std::memcmp(mapped_blob(layer, expert), host + offset, (size_t) blob) != 0) {
+                    fail("FileExpertSource: packed read verification differs from the mapped reader");
+                    return false;
+                }
+            }
+        }
+        copied.fetch_add(total);
+        if (total) packed_layers.fetch_add(1);
+        return true;
+    };
+#endif
     auto worker = [&]() {
         for (;;) {
             const int64_t layer = next_layer.fetch_add(1);
@@ -5095,14 +5160,19 @@ bool FileExpertSource::pin_cache_complement(
                 batch.clear();
                 return true;
             };
-            if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
+            bool layer_ready = false;
+#if defined(__linux__)
+            layer_ready = read_packed_layer(layer, blob_bytes);
+            if (failed.load()) return;
+#endif
+            if (!layer_ready && direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
                 std::vector<std::pair<int32_t, int32_t>> ahead;
                 for (int64_t expert = 0; expert < n_expert_; ++expert)
                     if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
                         ahead.emplace_back((int32_t) layer, (int32_t) expert);
                 (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
             }
-            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+            for (int64_t expert = 0; !layer_ready && expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
                 const uint64_t offset = offsets[index];
                 if (offset == kNoComplement) continue;
@@ -5316,6 +5386,15 @@ bool FileExpertSource::pin_cache_complement(
         worker();
         for (auto& t : pool) t.join();
     }
+#if defined(__linux__)
+    if (packed_fd >= 0) {
+        ::close(packed_fd);
+        const unsigned loaded = packed_layers.load();
+        if (!failed.load())
+            std::fprintf(stderr, "FileExpertSource: loaded %u/%lld layers directly into resident storage%s\n",
+                         loaded, (long long) n_layers_, verify_packed && loaded ? " (verified against mapping)" : "");
+    }
+#endif
     std::fflush(stderr);
     if (failed.load()) {
         err = fail_msg;

@@ -7539,6 +7539,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_IQ3S_EXACT1",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 708,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1361"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Use exact AVX2 rows for a single IQ3_S token on CPUs without AVX-512.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPU_IQ_ALL_EXACT1",
    "backends": [
     "cpu"
@@ -67850,6 +67880,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PACKED_READ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4612,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1363",
+    "docs/DETAILS.md:1364"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Read packed experts directly into the pageable cache complement on Linux.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PAIRED_Q8_W32",
    "backends": [
     "cuda-hip"
@@ -104966,6 +105027,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_STAGER_OFF_HOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1590,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1362"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Place prompt copy threads away from the host CPU when no explicit placement is set.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_STAGER_RING",
    "backends": [
     "cuda-hip",
@@ -112357,6 +112448,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_PACKED_READ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5100,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1364"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Check direct reads against the mapped expert file.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_PIPE",
    "backends": [
     "sycl"
@@ -114615,6 +114736,17 @@
    "note": "with effort_position=end on Qwen4 GGUF, moves low/high/xhigh reasoning effort to the end of long text prompts (>=8192 chars) to preserve prompt cache across effort changes (#10031)",
    "where": {
     "terminal/serve/server.py": "STRATA_Q4_TAIL_EFFORT"
+   }
+  },
+  {
+   "name": "STRATA_DOCUMENT_PREFIX",
+   "kind": "env",
+   "family": "qwen3.8-flash-next",
+   "status": "opt-in",
+   "default": "0",
+   "note": "In the model JSON env, allow an automatic checkpoint near the end of long text documents.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_DOCUMENT_PREFIX"
    }
   }
  ]
