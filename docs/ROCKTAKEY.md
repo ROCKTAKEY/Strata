@@ -5,34 +5,20 @@ It changes how NemoChonk Compact processes prompts, selects attention positions
 and generates tokens on AMD RDNA 3 GPUs. It also adds optional settings for
 Qwen3.8 Flash Next.
 
-## Run with Guix and lllmmm
+## Check GPU support with Guix
 
-With the [roquix channel](https://github.com/ROCKTAKEY/roquix) enabled, run
-the GPU self-test and open a shell with both programs.
+With the [roquix channel](https://github.com/ROCKTAKEY/roquix) enabled,
+run the fork’s GPU self-test.
 
 ```sh
 guix shell strata-hip-rocktakey -- strata-device --selftest
-guix shell lllmmm strata-hip-rocktakey
 ```
-
-The upstream and fork packages install the same command names. Run lllmmm
-from this shell so it finds the fork’s `strata-server` on `PATH`.
-
-Set `executable = "strata-server"` in the model entry in `lllmmm.toml`.
-In the JSON file named by that entry’s `config_file`, set `exe` to the
-engine for the model.
-
-| Model | JSON `exe` |
-| --- | --- |
-| Qwen3.8 Flash Next | `strata` |
-| NemoChonk | `strata-nemochonk` |
-| Muse Glimmer | `strata-glimmer` |
 
 ## Qwen3.8 Flash Next options
 
 All four options are off by default. Add the ones you need to the model
 JSON’s existing `env` object. For example, to reuse a long document across
-questions, add this entry and restart lllmmm.
+questions, set `STRATA_DOCUMENT_PREFIX` to `"1"` and restart the Strata server.
 
 ```json
 {

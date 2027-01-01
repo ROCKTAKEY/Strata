@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-**ROCKTAKEY fork** &mdash; [AMD RDNA 3, Qwen3.8 options and Guix setup with lllmmm](docs/ROCKTAKEY.md)
+**ROCKTAKEY fork** &mdash; [AMD RDNA 3, Qwen3.8 options and Guix setup](docs/ROCKTAKEY.md)
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
