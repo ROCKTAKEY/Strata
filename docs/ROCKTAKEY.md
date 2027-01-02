@@ -1,6 +1,6 @@
 # ROCKTAKEY’s Strata fork
 
-This fork builds on [Strata v0.2.48](https://github.com/Niko1221/Strata/releases/tag/v0.2.48).
+This fork builds on [Strata v0.2.49](https://github.com/Niko1221/Strata/releases/tag/v0.2.49).
 It changes how NemoChonk Compact processes prompts, selects attention positions
 and generates tokens on AMD RDNA 3 GPUs. It also adds optional settings for
 Qwen3.8 Flash Next.
